@@ -23,6 +23,8 @@ import { registerUnitime } from "./sources/unitime.js";
 import { registerStudentProfile } from "./sources/student-profile.js";
 import { registerSchedulePlanner } from "./sources/schedule-planner.js";
 import { registerUnitimeWrite } from "./sources/unitime-write.js";
+import { registerBoilerClasses } from "./sources/boilerclasses.js";
+import { registerRateMyProfessors } from "./sources/ratemyprofessors.js";
 
 const DEFAULT_TOOL_ANNOTATIONS = {
   readOnlyHint: true,
@@ -36,8 +38,10 @@ export const INSTRUCTIONS = [
   "",
   "Dining: dining_locations, dining_nearby, dining_menu, dining_find_item, dining_item_nutrition, dining_line_length.",
   "  dining_nearby answers 'I am at X, where should I eat' -- nearest first, with walk time and whether it takes a swipe or dining dollars.",
-  "Academics (catalog & grades): list_terms, list_subjects, search_courses, course_sections,",
-  "  find_building, academic_calendar, course_grades (BoilerGrades historical GPA, %A, and %DFW).",
+  "Academics (catalog, grades & professor reviews): list_terms, list_subjects, search_courses, course_sections,",
+  "  find_building, academic_calendar, course_grades (BoilerGrades historical GPA, %A, and %DFW),",
+  "  boilerclasses_search, boilerclasses_course (GenEds, GPA filters, semantic search),",
+  "  rmp_search_professors, rmp_professor_reviews (RateMyProfessors ratings, difficulty, tags & comments).",
   "Exams (Registrar-published schedule): course_exams, upcoming_exams, exam_schedule_status.",
   "  Evening exams are the mid-semester ones held outside class time; finals are the",
   "  end-of-term block. upcoming_exams(courses) answers 'what should I study now'.",
@@ -77,7 +81,7 @@ export const INSTRUCTIONS = [
 /** One fully-registered server. Callers own the transport. */
 export function createServer(): McpServer {
   const server = new McpServer(
-    { name: "purdue-mcp", version: "0.9.0" },
+    { name: "purdue-mcp", version: "0.10.0" },
     { instructions: INSTRUCTIONS },
   );
 
@@ -138,6 +142,8 @@ export function createServer(): McpServer {
   registerStudentProfile(server);
   registerSchedulePlanner(server);
   registerUnitimeWrite(server);
+  registerBoilerClasses(server);
+  registerRateMyProfessors(server);
 
   return server;
 }

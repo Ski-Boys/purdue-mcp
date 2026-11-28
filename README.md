@@ -2,7 +2,7 @@
 
 One MCP server for **Purdue University (West Lafayette) data** — dining menus, live gym and library occupancy, the course catalog, historical grade distributions, Banner 9 live seats and personal schedules, Simple Syllabus, CityBus real-time GPS & ETAs, campus closures/parking/accessibility, IT status, campus events, student orgs, library hours & workshops, athletics rosters & schedules, news, and weather. Point any MCP client (Claude Code, Claude Desktop, Cursor, …) at it and ask "what's for dinner at Wiley", "how busy is WALC", or "when's the next bus from the PMU".
 
-**64 tools across 22 sources.**
+**68 tools across 24 sources.**
 
 Most tools read public, unauthenticated Purdue data. For Banner 9, UniTime Scheduling, and Simple Syllabus, optional **Microsoft Entra SSO** authentication (`purdue-mcp-auth` or `PURDUE_ENTRA_*`) is supported. All read tools are strictly read-only; UniTime writes are disabled by default (`PURDUE_MCP_ALLOW_WRITES=true`), never perform standalone drops, and require a two-phase `preview_*` → `apply_*` single-use confirmation token. Brightspace LMS coursework stays out of scope (use [`RohanMuppa/brightspace-mcp-server`](https://github.com/RohanMuppa/brightspace-mcp-server) for Brightspace).
 
@@ -163,6 +163,10 @@ Browser-backed flows (`purdue-mcp-huddle` and `purdue-mcp-auth`) resolve a brows
 | `course_sections` | CRNs, section types, meeting days/times, rooms, and instructors for a term |
 | `find_building` | Resolve a building code or name, e.g. `LWSN` → Lawson Computer Science Bldg, `BHEE` → Electrical Engineering Bldg |
 | `course_grades` | Historical Purdue grade distributions, section-weighted GPA, %A, and %DFW by course or instructor (BoilerGrades, Summer 2016–Spring 2026) |
+| `boilerclasses_search` | Search BoilerClasses with GenEd (`BSS`, `HUM`, `IL`, `OC`, `QR`, `SCI`, `STS`, `WC`), min/max GPA, credit/level, or semantic topic search |
+| `boilerclasses_course` | Detailed BoilerClasses breakdown: per-professor GPA trends, recent offerings, and section timings |
+| `rmp_search_professors` | Search Purdue West Lafayette professors on RateMyProfessors for ratings, difficulty, retake %, tags, and links |
+| `rmp_professor_reviews` | Read RateMyProfessors student reviews and course-filtered comments for a Purdue professor |
 
 ### Campus Operations, IT & Safety
 
@@ -261,6 +265,8 @@ Dates default to **today in the campus timezone** (`America/Indiana/Indianapolis
 | Purdue Simple Syllabus | `purdue.simplesyllabus.com` | Strictly read-only course syllabi. Entra SSO authenticated (`purdue-mcp-auth`). |
 | Purdue.io | `api.purdue.io/odata` | Community-run open-source catalog mirror ([Purdue-io/PurdueApi](https://github.com/Purdue-io/PurdueApi)) |
 | BoilerGrades | `boilergrades.com/api` | Historical Purdue grade distributions (Summer 2016–Spring 2026) |
+| BoilerClasses | `boilerclasses.com/api` | Course catalog search, GenEd/GPA filtering, vector semantic search, instructor trends |
+| RateMyProfessors | `ratemyprofessors.com/graphql` | Purdue WL professor ratings, difficulty, tags, and student reviews |
 | Purdue Events | `events.purdue.edu/api/2` | Localist public API |
 | Huddle | `gethuddle.social/api/firestore/events` | Student-run event app; one request returns the whole college corpus. Behind Vercel's bot challenge, so it is pulled by `purdue-mcp-huddle` on your own machine rather than fetched live — see below. |
 | BoilerLink | `boilerlink.purdue.edu/api/discovery` | Anthology Engage public discovery API. Same host students use; `purdue.campuslabs.com/engage` serves it too. All ~1,200 orgs and ~1,500 upcoming events are indexed and ranked locally. |

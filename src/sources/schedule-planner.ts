@@ -11,6 +11,7 @@ import {
   runWithEntraHandling,
 } from "./banner.js";
 import { fetchBoilerGradesByCourse, type GradeAggregate } from "./grades.js";
+import { fetchPurdueRmpProfessor, type RmpTeacherSummary } from "./ratemyprofessors.js";
 
 export type DayCode = "M" | "T" | "W" | "R" | "F" | "S" | "U";
 
@@ -49,6 +50,7 @@ export interface PlannerPreferences {
   campus?: string;
   maxSchedules?: number;
   gradesByCourse?: ReadonlyMap<string, ReadonlyMap<string, GradeAggregate>>;
+  rmpByInstructor?: ReadonlyMap<string, RmpTeacherSummary>;
 }
 
 export interface RankedSchedule {
@@ -56,6 +58,7 @@ export interface RankedSchedule {
   choices: CourseComponentChoice[];
   notes: string[];
   instructorGrades: Array<{ course: string; instructor: string; stats: GradeAggregate }>;
+  instructorRmp: Array<{ course: string; instructor: string; rmp: RmpTeacherSummary }>;
 }
 
 const DAY_TOKEN_MAP: Record<string, DayCode> = {
@@ -484,7 +487,9 @@ export function buildRankedSchedules(
     let score = 0;
     const notes = new Set<string>();
     const instructorGrades: RankedSchedule["instructorGrades"] = [];
+    const instructorRmp: RankedSchedule["instructorRmp"] = [];
     const seenGradeKey = new Set<string>();
+    const seenRmpKey = new Set<string>();
 
     for (const ch of choices) {
       if (prefs.openOnly === false && (ch.minSeatsAvailable ?? 0) > 0) {
@@ -507,6 +512,17 @@ export function buildRankedSchedules(
           if (!seenGradeKey.has(gk)) {
             seenGradeKey.add(gk);
             instructorGrades.push({ course: ch.course, instructor: instr, stats: matched.stats });
+          }
+        }
+        const rmp = prefs.rmpByInstructor?.get(instr);
+        if (rmp && rmp.avgRating > 0) {
+          if (rmp.numRatings >= 3) {
+            score += Number(((rmp.avgRating - 3.5) * 8).toFixed(2));
+          }
+          const rk = `${ch.course}|${instr}`;
+          if (!seenRmpKey.has(rk)) {
+            seenRmpKey.add(rk);
+            instructorRmp.push({ course: ch.course, instructor: instr, rmp });
           }
         }
       }
@@ -553,6 +569,7 @@ export function buildRankedSchedules(
       choices,
       notes: [...notes],
       instructorGrades,
+      instructorRmp,
     };
   });
 
@@ -640,6 +657,10 @@ export function registerSchedulePlanner(server: McpServer): void {
           .max(5)
           .optional()
           .describe("Maximum ranked schedules to return (1-5). Default 3."),
+        include_rmp: z
+          .boolean()
+          .optional()
+          .describe("Enrich & rank instructors with RateMyProfessors ratings. Default true."),
       },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
@@ -666,6 +687,26 @@ export function registerSchedulePlanner(server: McpServer): void {
           fetchedSections.push({ course, sections: res.sections });
         }
 
+        const rmpByInstructor = new Map<string, RmpTeacherSummary>();
+        if (args.include_rmp ?? true) {
+          const uniqueInstructors = [
+            ...new Set(
+              fetchedSections.flatMap((entry) =>
+                entry.sections
+                  .filter((s) => matchesCampus(s, args.campus ?? "West Lafayette"))
+                  .flatMap(sectionInstructors),
+              ),
+            ),
+          ].slice(0, 16);
+
+          const rmpResults = await Promise.all(
+            uniqueInstructors.map(async (name) => [name, await fetchPurdueRmpProfessor(name, 2)] as const),
+          );
+          for (const [name, summary] of rmpResults) {
+            if (summary) rmpByInstructor.set(name, summary);
+          }
+        }
+
         const { schedules, skipped } = buildRankedSchedules(fetchedSections, {
           preferredProfessors: args.preferred_professors,
           avoidProfessors: args.avoid_professors,
@@ -679,6 +720,7 @@ export function registerSchedulePlanner(server: McpServer): void {
           campus: args.campus,
           maxSchedules: args.max_schedules,
           gradesByCourse,
+          rmpByInstructor,
         });
 
         const out = [
@@ -729,6 +771,18 @@ export function registerSchedulePlanner(server: McpServer): void {
               const gpa = ig.stats.avgGpa !== null ? ig.stats.avgGpa.toFixed(2) : "n/a";
               out.push(
                 `    ${ig.course} · ${ig.instructor}: avg GPA ${gpa} (${ig.stats.pctA.toFixed(1)}% A, ${ig.stats.sections} sec)`,
+              );
+            }
+          }
+          if (sched.instructorRmp.length) {
+            out.push("  RateMyProfessors:");
+            for (const ir of sched.instructorRmp) {
+              const wta =
+                ir.rmp.wouldTakeAgainPercent >= 0
+                  ? `, ${Math.round(ir.rmp.wouldTakeAgainPercent)}% retake`
+                  : "";
+              out.push(
+                `    ${ir.course} · ${ir.instructor} (${ir.rmp.name}): ${ir.rmp.avgRating.toFixed(1)}/5 (diff ${ir.rmp.avgDifficulty.toFixed(1)}, ${ir.rmp.numRatings} ratings${wta}) · ${ir.rmp.url}`,
               );
             }
           }
