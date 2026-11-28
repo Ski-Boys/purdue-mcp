@@ -1,6 +1,6 @@
 {
   "name": "purdue-mcp",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "MCP server for Purdue University data: dining, live gym & library occupancy, courses, Banner 9, syllabi, grades, CityBus real-time transit, campus operations, events, libraries, athletics, news, weather.",
   "license": "MIT",
   "type": "module",
@@ -41,7 +41,7 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",
     "cloakbrowser": "^0.7.3",
-    "puppeteer-core": "^25.0.0",
+    "playwright-core": "^1.58.2",
     "zod": "^3.23.8"
   },
   "devDependencies": {

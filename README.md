@@ -107,16 +107,16 @@ Sessions are encrypted at rest with AES-256-GCM in `~/.cache/purdue-mcp/entra-se
 
 > **HTTP server note:** If running `purdue-mcp-http` on a non-loopback `HOST` with `PURDUE_ENTRA_*` credentials set, restrict network access (it logs a startup warning because the HTTP transport has no built-in client auth).
 
-### Browser Backend (Huddle & Entra SSO)
+### Browser Backend (Huddle & Entra SSO — CloakBrowser)
 
-Browser-backed flows (`purdue-mcp-huddle` and `purdue-mcp-auth`) resolve a browser backend in the following order:
+Browser-backed flows (`purdue-mcp-huddle` and `purdue-mcp-auth`) run on [CloakBrowser](https://cloakbrowser.dev) stealth Chromium (`playwright-core`) and resolve in this order:
 
 | Variable | Purpose |
 | --- | --- |
-| `PURDUE_MCP_CDP_URL` | Connect to an existing remote/local DevTools endpoint (`ws://`, `wss://`, `http://`, or `https://`) instead of launching a local browser. |
-| `CLOAKBROWSER_LICENSE_KEY` | Use CloakBrowser stealth Chromium (also auto-selected when a CloakBrowser binary is cached or `CLOAKBROWSER_BINARY_PATH` is set). |
-| `CLOAKBROWSER_BINARY_PATH` | Optional path to a custom CloakBrowser executable. |
-| `PURDUE_MCP_CHROME` | Explicit path to a local Chrome, Chromium, Edge, or Brave executable (falls back to `PUPPETEER_EXECUTABLE_PATH` or standard OS install paths). |
+| `PURDUE_MCP_CDP_URL` | Connect to an existing remote/local DevTools endpoint (`ws://`, `wss://`, `http://`, or `https://`) via `connectOverCDP` instead of launching CloakBrowser locally. |
+| `CLOAKBROWSER_LICENSE_KEY` | Use CloakBrowser stealth Chromium (also auto-selected when a CloakBrowser binary or `~/.cloakbrowser/license.key` is cached via `npx cloakbrowser login`, or `CLOAKBROWSER_BINARY_PATH` is set). |
+| `CLOAKBROWSER_BINARY_PATH` | Optional path to a local CloakBrowser stealth Chromium executable. |
+| `CLOAKBROWSER_CACHE_DIR` | Directory holding cached CloakBrowser binaries and `license.key` (default `~/.cloakbrowser`). |
 
 ## Tools
 
@@ -302,9 +302,8 @@ npx -y purdue-mcp-huddle          # ~4s, uses a browser you already have
 That writes `~/.cache/purdue-mcp/huddle-purdue.json` (~2,600 events) and
 `huddle_events` prefers it from then on. Nothing is installed as a service,
 nothing runs in the background, and no browser profile or login is touched — a
-throwaway profile opens the public events page, reads the API from inside it,
-and exits. `puppeteer-core` drives a browser you already have (or CloakBrowser/CDP
-if configured); no browser is downloaded unless you use CloakBrowser.
+throwaway profile opens the public events page via CloakBrowser (`playwright-core`) or `PURDUE_MCP_CDP_URL`, reads the API from inside it,
+and exits.
 
 To keep it current, put it on cron — or don't, and refresh when you care. Every
 response states how old its copy is and warns past six hours. Full setup,
@@ -317,8 +316,7 @@ which an agent can follow on your behalf.
 | `~/.cache/purdue-mcp/huddle-purdue.json` | You ran the refresher. |
 | A copy on this repo's `data` branch | You haven't. Refreshed by hand, often stale, and labelled "shared copy" in every response. |
 
-Requires a Chromium-family browser (Chrome, Chromium, Edge, Brave), CloakBrowser,
-or `PURDUE_MCP_CDP_URL`. Firefox cannot be used — it does not speak the DevTools protocol.
+Requires CloakBrowser (`CLOAKBROWSER_LICENSE_KEY`, `npx cloakbrowser login`, or `CLOAKBROWSER_BINARY_PATH`) or `PURDUE_MCP_CDP_URL`. Firefox cannot be used — it does not speak the DevTools protocol.
 
 API responses are cached in-process with short TTLs (30s–24h depending on how fast the data moves) to stay a polite client. On disk, only optional local state is persisted under `~/.cache/purdue-mcp/`: `huddle-purdue.json` (when you run `purdue-mcp-huddle`) and encrypted Entra SSO session files (`entra-session.enc.json`, `session.key`, `entra-profile/`) when you authenticate with `purdue-mcp-auth`.
 

@@ -1,75 +1,20 @@
-import { existsSync, mkdirSync, readdirSync } from "node:fs";
-import { delimiter, join } from "node:path";
-import { homedir, platform, userInfo } from "node:os";
+import { existsSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { homedir, userInfo } from "node:os";
 import { binaryInfo } from "cloakbrowser";
-import type { Browser, Page } from "puppeteer-core";
+import type { Browser, BrowserContext, Cookie, ElementHandle, Page } from "playwright-core";
+
+export type { BrowserContext, Cookie, ElementHandle, Page };
 
 /**
- * Browser session resolution and launch, modeled on muse-browser:
+ * Browser session resolution and launch, powered natively by CloakBrowser (Playwright):
  *   1. Remote/local CDP endpoint (`PURDUE_MCP_CDP_URL`)
- *   2. CloakBrowser stealth Chromium (`CLOAKBROWSER_LICENSE_KEY`, `CLOAKBROWSER_BINARY_PATH`, or cached binary)
- *   3. System Chrome / Chromium / Edge / Brave fallback via `puppeteer-core`
+ *   2. CloakBrowser stealth Chromium (`CLOAKBROWSER_LICENSE_KEY`, saved `~/.cloakbrowser/license.key`,
+ *      `CLOAKBROWSER_BINARY_PATH`, or cached binary)
  */
 
-const PLACEHOLDER_RE = /^(?:your[-_]?key|your[-_]?license[-_]?key|placeholder|changeme|replace[-_]?me|none|null|undefined)$/i;
-
-const BIN_NAMES: Record<string, string[]> = {
-  linux: [
-    "google-chrome",
-    "google-chrome-stable",
-    "chromium",
-    "chromium-browser",
-    "microsoft-edge",
-    "brave-browser",
-  ],
-  darwin: [],
-  win32: [],
-};
-
-function knownPaths(os: string, env: NodeJS.ProcessEnv): string[] {
-  if (os === "darwin") {
-    return [
-      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-      "/Applications/Chromium.app/Contents/MacOS/Chromium",
-      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-      "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-      `${homedir()}/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`,
-    ];
-  }
-  if (os === "win32") {
-    const localAppData = env.LOCALAPPDATA?.trim();
-    return [
-      "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-      "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-      ...(localAppData ? [join(localAppData, "Google\\Chrome\\Application\\chrome.exe")] : []),
-      "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-      "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-    ];
-  }
-  if (os === "linux") {
-    return [
-      "/usr/bin/google-chrome",
-      "/usr/bin/chromium",
-      "/usr/bin/chromium-browser",
-      "/usr/bin/microsoft-edge",
-    ];
-  }
-  return [];
-}
-
-/**
- * Sandboxed wrappers, tried only when nothing else exists. A flatpak Chrome
- * starts inside its own sandbox and does not reliably hand the launcher a
- * debug channel back. Real binaries first, always.
- */
-const SANDBOXED = [
-  "/var/lib/flatpak/exports/bin/com.google.Chrome",
-  `${homedir()}/.local/share/flatpak/exports/bin/com.google.Chrome`,
-  "/var/lib/flatpak/exports/bin/org.chromium.Chromium",
-  "/snap/bin/chromium",
-];
-
-const isSandboxed = (path: string) => /flatpak|snap/.test(path);
+const PLACEHOLDER_RE =
+  /^(?:your[-_]?key|your[-_]?license[-_]?key|placeholder|changeme|replace[-_]?me|none|null|undefined)$/i;
 
 /** Strip whitespace and reject empty or placeholder values from env vars. */
 export function cleanEnvValue(raw: string | undefined): string | undefined {
@@ -91,86 +36,26 @@ export function redactCdpUrl(raw: string): string {
   }
 }
 
-/** Whatever puppeteer downloaded for some other project on this machine. */
-function puppeteerCache(): string[] {
-  const root = join(homedir(), ".cache", "puppeteer", "chrome");
-  if (!existsSync(root)) return [];
-  try {
-    return readdirSync(root)
-      .sort()
-      .reverse()
-      .flatMap((dir) =>
-        [
-          "chrome-linux64/chrome",
-          "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
-          "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
-          "chrome-win64/chrome.exe",
-        ].map((rel) => join(root, dir, rel)),
-      );
-  } catch {
-    return [];
-  }
-}
-
-function onPath(
-  name: string,
-  env: NodeJS.ProcessEnv,
-  os: string,
-  pathExists: (p: string) => boolean,
-): string | null {
-  const exts = os === "win32" ? [".exe", ".cmd", ""] : [""];
-  for (const dir of (env.PATH ?? "").split(delimiter)) {
-    if (!dir) continue;
-    for (const ext of exts) {
-      const full = join(dir, name + ext);
-      if (pathExists(full)) return full;
-    }
-  }
-  return null;
-}
-
-/** The first Chrome-family binary on this machine, or null. */
-export function findChrome(
-  env: NodeJS.ProcessEnv = process.env,
-  pathExists: (p: string) => boolean = existsSync,
-  os: string = platform(),
-): string | null {
-  const explicit = cleanEnvValue(env.PURDUE_MCP_CHROME) || cleanEnvValue(env.PUPPETEER_EXECUTABLE_PATH);
-  if (explicit) return pathExists(explicit) ? explicit : null;
-
-  for (const name of BIN_NAMES[os] ?? []) {
-    const hit = onPath(name, env, os, pathExists);
-    if (hit) return hit;
-  }
-  for (const candidate of [...knownPaths(os, env), ...puppeteerCache(), ...SANDBOXED]) {
-    if (candidate && pathExists(candidate)) return candidate;
-  }
-  return null;
-}
-
 export class NoBrowserError extends Error {
   constructor() {
     super(
-      "No browser backend available. Set PURDUE_MCP_CDP_URL, configure CloakBrowser " +
-        "(CLOAKBROWSER_LICENSE_KEY or CLOAKBROWSER_BINARY_PATH), install Chrome/Edge/Brave, " +
-        "or set PURDUE_MCP_CHROME. Firefox cannot be used — it does not speak the DevTools protocol.",
+      "No CloakBrowser backend available. Set CLOAKBROWSER_LICENSE_KEY (or run `npx cloakbrowser login`), " +
+        "set CLOAKBROWSER_BINARY_PATH, or configure PURDUE_MCP_CDP_URL.",
     );
   }
 }
 
 export type BrowserBackend =
   | { mode: "cdp"; cdpUrl: string }
-  | { mode: "cloakbrowser"; licenseKey?: string; binaryPath?: string; cached: boolean }
-  | { mode: "system-chrome"; executablePath: string }
+  | { mode: "cloakbrowser"; licenseKey?: string; binaryPath?: string; cached: boolean; hasLicenseFile: boolean }
   | { mode: "none" };
 
 export type BrowserResolveDeps = {
-  findChrome?: () => string | null;
   isBinaryInstalled?: () => boolean;
   fileExists?: (p: string) => boolean;
 };
 
-/** Resolve which browser engine to use without triggering network downloads. */
+/** Resolve which CloakBrowser/CDP engine to use without triggering network downloads. */
 export function resolveBrowserBackend(
   env: NodeJS.ProcessEnv = process.env,
   deps: BrowserResolveDeps = {},
@@ -183,6 +68,9 @@ export function resolveBrowserBackend(
   const fileExists = deps.fileExists ?? existsSync;
   const binaryPath = customBin && fileExists(customBin) ? customBin : undefined;
 
+  const cacheDir = cleanEnvValue(env.CLOAKBROWSER_CACHE_DIR) ?? join(homedir(), ".cloakbrowser");
+  const hasLicenseFile = fileExists(join(cacheDir, "license.key"));
+
   let cached = false;
   try {
     cached = deps.isBinaryInstalled ? deps.isBinaryInstalled() : binaryInfo().installed;
@@ -190,12 +78,9 @@ export function resolveBrowserBackend(
     cached = false;
   }
 
-  if (licenseKey || binaryPath || cached) {
-    return { mode: "cloakbrowser", licenseKey, binaryPath, cached };
+  if (licenseKey || binaryPath || cached || hasLicenseFile) {
+    return { mode: "cloakbrowser", licenseKey, binaryPath, cached, hasLicenseFile };
   }
-
-  const executablePath = deps.findChrome ? deps.findChrome() : findChrome(env, fileExists);
-  if (executablePath) return { mode: "system-chrome", executablePath };
 
   return { mode: "none" };
 }
@@ -208,8 +93,9 @@ export type BrowserSessionOptions = {
 };
 
 export type BrowserSession = {
-  browser: Browser;
-  engine: "cdp" | "cloakbrowser" | "system-chrome";
+  context: BrowserContext;
+  newPage: () => Promise<Page>;
+  engine: "cdp" | "cloakbrowser";
   executablePath?: string;
   close: () => Promise<void>;
 };
@@ -222,46 +108,9 @@ const isRootUid = (): boolean => {
   }
 };
 
-async function launchSystemChrome(
-  executablePath: string,
-  opts: BrowserSessionOptions,
-): Promise<BrowserSession> {
-  const { launch } = await import("puppeteer-core");
-  if (opts.userDataDir) mkdirSync(opts.userDataDir, { recursive: true });
-  const browser = await launch({
-    executablePath,
-    headless: opts.headless ?? true,
-    timeout: 30_000,
-    protocolTimeout: 20_000,
-    ...(opts.userDataDir ? { userDataDir: opts.userDataDir } : {}),
-    args: [
-      "--disable-blink-features=AutomationControlled",
-      "--disable-gpu",
-      "--disable-dev-shm-usage",
-      ...(isRootUid() ? ["--no-sandbox", "--disable-setuid-sandbox"] : []),
-    ],
-  });
-  return {
-    browser,
-    engine: "system-chrome",
-    executablePath,
-    close: async () => {
-      await Promise.race([
-        browser.close().catch(() => {}),
-        new Promise((resolve) => setTimeout(resolve, 5_000)),
-      ]);
-      try {
-        browser.process()?.kill("SIGKILL");
-      } catch {
-        // Ignore cleanup kill errors if process already exited.
-      }
-    },
-  };
-}
-
 /**
- * Open a browser session using remote CDP, CloakBrowser stealth Chromium, or system Chrome.
- * In CDP mode, `close()` disconnects without closing the shared remote browser.
+ * Open a CloakBrowser stealth Chromium session (or remote CDP session).
+ * In CDP mode, `close()` disconnects without closing a shared remote browser.
  */
 export async function openBrowserSession(
   opts: BrowserSessionOptions = {},
@@ -273,80 +122,82 @@ export async function openBrowserSession(
 
   if (backend.mode === "cdp") {
     say(`browser: cdp (${redactCdpUrl(backend.cdpUrl)})`);
-    const puppeteer = await import("puppeteer-core");
+    const { chromium } = await import("playwright-core");
     const isWs = /^wss?:\/\//i.test(backend.cdpUrl);
     const isHttp = /^https?:\/\//i.test(backend.cdpUrl);
     if (!isWs && !isHttp) {
       throw new Error("Invalid PURDUE_MCP_CDP_URL: expected ws://, wss://, http://, or https://");
     }
-    const browser = await puppeteer.connect(
-      isWs ? { browserWSEndpoint: backend.cdpUrl } : { browserURL: backend.cdpUrl },
-    );
+    const browser: Browser = await chromium.connectOverCDP(backend.cdpUrl, {
+      timeout: opts.timeoutMs ?? 30_000,
+    });
+    const context =
+      browser.contexts()[0] ??
+      (await browser.newContext({ viewport: { width: 1280, height: 900 } }));
     return {
-      browser,
+      context,
+      newPage: () => context.newPage(),
       engine: "cdp",
       close: async () => {
-        await browser.disconnect();
+        await Promise.race([
+          browser.close().catch(() => {}),
+          new Promise((resolve) => setTimeout(resolve, 5_000)),
+        ]);
       },
     };
   }
 
-  if (backend.mode === "cloakbrowser") {
-    // Prevent a literal placeholder env value from triggering an invalid license check.
-    if (!backend.licenseKey && process.env.CLOAKBROWSER_LICENSE_KEY !== undefined) {
-      delete process.env.CLOAKBROWSER_LICENSE_KEY;
-    }
-    try {
-      say(`browser: cloakbrowser (${backend.binaryPath ?? (backend.cached ? "cached" : "managed")})`);
-      const cloak = await import("cloakbrowser/puppeteer");
-      const commonArgs = [
-        "--disable-gpu",
-        "--disable-dev-shm-usage",
-        ...(isRootUid() ? ["--no-sandbox"] : []),
-      ];
-      const launchOptions = { timeout: 30_000 };
-      let browser: Browser;
-      if (opts.userDataDir) {
-        mkdirSync(opts.userDataDir, { recursive: true });
-        browser = await cloak.launchPersistentContext({
-          userDataDir: opts.userDataDir,
-          headless: opts.headless ?? true,
-          ...(backend.licenseKey ? { licenseKey: backend.licenseKey } : {}),
-          args: commonArgs,
-          launchOptions,
-        });
-      } else {
-        browser = await cloak.launch({
-          headless: opts.headless ?? true,
-          ...(backend.licenseKey ? { licenseKey: backend.licenseKey } : {}),
-          args: commonArgs,
-          launchOptions,
-        });
-      }
-      return {
-        browser,
-        engine: "cloakbrowser",
-        executablePath: backend.binaryPath,
-        close: async () => {
-          await browser.close();
-        },
-      };
-    } catch (e) {
-      const err = e as Error;
-      if (err.name === "BinaryVerificationError") throw err;
-      const fallback = findChrome();
-      if (!fallback) throw err;
-      say(`warning: CloakBrowser unavailable (${err.message}); falling back to ${fallback}`);
-      return launchSystemChrome(fallback, opts);
-    }
+  // Prevent a literal placeholder env value from triggering an invalid license check.
+  if (!backend.licenseKey && process.env.CLOAKBROWSER_LICENSE_KEY !== undefined) {
+    delete process.env.CLOAKBROWSER_LICENSE_KEY;
   }
 
-  say(`browser: ${backend.executablePath}`);
-  return launchSystemChrome(backend.executablePath, opts);
+  say(`browser: cloakbrowser (${backend.binaryPath ?? (backend.cached ? "cached" : "managed")})`);
+  const { launchContext, launchPersistentContext } = await import("cloakbrowser");
+  const commonArgs = [
+    "--disable-gpu",
+    "--disable-dev-shm-usage",
+    ...(isRootUid() ? ["--no-sandbox", "--disable-setuid-sandbox"] : []),
+  ];
+  const launchOptions = { timeout: opts.timeoutMs ?? 30_000 };
+  const viewport = { width: 1280, height: 900 };
+  let context: BrowserContext;
+  if (opts.userDataDir) {
+    mkdirSync(opts.userDataDir, { recursive: true });
+    context = await launchPersistentContext({
+      userDataDir: opts.userDataDir,
+      headless: opts.headless ?? true,
+      viewport,
+      ...(backend.licenseKey ? { licenseKey: backend.licenseKey } : {}),
+      args: commonArgs,
+      launchOptions,
+    });
+  } else {
+    context = await launchContext({
+      headless: opts.headless ?? true,
+      viewport,
+      ...(backend.licenseKey ? { licenseKey: backend.licenseKey } : {}),
+      args: commonArgs,
+      launchOptions,
+    });
+  }
+
+  return {
+    context,
+    newPage: () => context.newPage(),
+    engine: "cloakbrowser",
+    executablePath: backend.binaryPath,
+    close: async () => {
+      await Promise.race([
+        context.close().catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 5_000)),
+      ]);
+    },
+  };
 }
 
 /**
- * Load `pageUrl` in a browser session, wait for `ready` to match the title,
+ * Load `pageUrl` in a CloakBrowser session, wait for `ready` to match the title,
  * then run `fetch(apiPath)` from inside that page and return the parsed JSON.
  */
 export async function fetchInPage<T>(
@@ -370,14 +221,18 @@ export async function fetchInPage<T>(
 
   let page: Page | undefined;
   try {
-    page = await session.browser.newPage();
-    await page.setViewport({ width: 1280, height: 900 });
+    page = await session.newPage();
+    await page.setViewportSize({ width: 1280, height: 900 });
     await page.goto(pageUrl, { waitUntil: "domcontentloaded", timeout });
 
     if (opts.ready) {
       const pattern = opts.ready;
       await page
-        .waitForFunction((re: string) => new RegExp(re).test(document.title), { timeout: 30_000 }, pattern.source)
+        .waitForFunction(
+          (re: string) => new RegExp(re).test(document.title),
+          pattern.source,
+          { timeout: 30_000 },
+        )
         .catch(() => {});
       const title = await page.title();
       if (!pattern.test(title)) {
@@ -395,21 +250,6 @@ export async function fetchInPage<T>(
 
     if (res.status !== 200) throw new Error(`upstream ${res.status}: ${res.body.slice(0, 200)}`);
     return JSON.parse(res.body) as T;
-  } catch (e) {
-    const err = e as Error;
-    if (
-      session.engine === "system-chrome" &&
-      session.executablePath &&
-      isSandboxed(session.executablePath) &&
-      /timeout|timed out|target closed/i.test(err.message)
-    ) {
-      throw new Error(
-        `${session.executablePath} is a sandboxed (flatpak/snap) browser and did not respond — those ` +
-          "hand automation an unreliable debug channel. Install a normal Chrome or Chromium, " +
-          "or set PURDUE_MCP_CHROME to one.",
-      );
-    }
-    throw err;
   } finally {
     await page?.close().catch(() => {});
     await session.close().catch(() => {});

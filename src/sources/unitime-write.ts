@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { Page } from "puppeteer-core";
+import type { ElementHandle, Page } from "../lib/browser.js";
 import { text, type ToolResult } from "../lib/result.js";
 import { campusNowLabel } from "../lib/time.js";
 import {
@@ -345,7 +345,7 @@ async function applyGlobalPreferencesOnPage(
   }, prefs);
 
   await closeAnyVisibleDialog(page, true);
-  await page.waitForNetworkIdle({ idleTime: 400, timeout: 4_000 }).catch(() => {});
+  await page.waitForLoadState("networkidle", { timeout: 4_000 }).catch(() => {});
 }
 
 async function openCourseFinderForSlot(page: Page, slotIndex: number): Promise<boolean> {
@@ -381,14 +381,16 @@ async function openCourseFinderForSlot(page: Page, slotIndex: number): Promise<b
 
 async function clearAndTypeElement(
   page: Page,
-  el: import("puppeteer-core").ElementHandle<HTMLInputElement>,
+  el: ElementHandle<HTMLInputElement>,
   value: string,
   delay = 15,
 ): Promise<void> {
   await el.click();
-  await page.evaluate((inp) => {
-    if (typeof inp.select === "function") inp.select();
-  }, el);
+  await el
+    .evaluate((inp) => {
+      if (typeof inp.select === "function") inp.select();
+    })
+    .catch(() => {});
   await page.keyboard.press("Backspace");
   await page.keyboard.type(value, { delay });
 }
@@ -430,7 +432,7 @@ async function filterAndInspectCourseFinder(
       });
       const el = filterHandle.asElement();
       if (el) {
-        await clearAndTypeElement(page, el as import("puppeteer-core").ElementHandle<HTMLInputElement>, courseCode);
+        await clearAndTypeElement(page, el as ElementHandle<HTMLInputElement>, courseCode);
         await new Promise((r) => setTimeout(r, 1200));
         await page.evaluate((target) => {
           const dlg = [...document.querySelectorAll(".unitime-DialogBox, .gwt-DialogBox, .unitime-PopupPanel")].find(
@@ -590,7 +592,7 @@ async function setPriorityInputText(
       null
     );
   }, ariaPrefix);
-  const el = handle.asElement() as import("puppeteer-core").ElementHandle<HTMLInputElement> | null;
+  const el = handle.asElement() as ElementHandle<HTMLInputElement> | null;
   if (!el) {
     throw new Error(`Could not locate UniTime CRF input matching "${ariaPrefix}".`);
   }
@@ -1211,7 +1213,7 @@ export function registerUnitimeWrite(server: McpServer): void {
               throw new Error("Could not click 'Submit Requests' button on UniTime CRF page.");
             }
 
-            await page.waitForNetworkIdle({ idleTime: 600, timeout: 8_000 }).catch(() => {});
+            await page.waitForLoadState("networkidle", { timeout: 8_000 }).catch(() => {});
             await new Promise((r) => setTimeout(r, 800));
 
             const submitMessages = await page.evaluate(() => {
@@ -1532,7 +1534,7 @@ export function registerUnitimeWrite(server: McpServer): void {
                 );
                 return dlg?.querySelector('input[type="text"]') ?? null;
               });
-              const el = inpHandle.asElement() as import("puppeteer-core").ElementHandle<HTMLInputElement> | null;
+              const el = inpHandle.asElement() as ElementHandle<HTMLInputElement> | null;
               if (el) {
                 await clearAndTypeElement(page, el, plan.targetCrns[0] ?? plan.course);
                 await new Promise((r) => setTimeout(r, 900));
@@ -1633,7 +1635,7 @@ export function registerUnitimeWrite(server: McpServer): void {
                 );
                 return dlg?.querySelector('input[type="password"], input[type="text"]') ?? null;
               });
-              const pinEl = pinHandle.asElement() as import("puppeteer-core").ElementHandle<HTMLInputElement> | null;
+              const pinEl = pinHandle.asElement() as ElementHandle<HTMLInputElement> | null;
               if (pinEl) {
                 await clearAndTypeElement(page, pinEl, pin.trim(), 10);
                 await page.evaluate(() => {
@@ -1643,11 +1645,11 @@ export function registerUnitimeWrite(server: McpServer): void {
                   const okBtn = dlg && [...dlg.querySelectorAll("button")].find((b) => /^(?:OK|Submit|Confirm)$/i.test(b.textContent?.trim() || ""));
                   if (okBtn instanceof HTMLElement) okBtn.click();
                 });
-                await page.waitForNetworkIdle({ idleTime: 600, timeout: 8_000 }).catch(() => {});
+                await page.waitForLoadState("networkidle", { timeout: 8_000 }).catch(() => {});
               }
             }
 
-            await page.waitForNetworkIdle({ idleTime: 600, timeout: 8_000 }).catch(() => {});
+            await page.waitForLoadState("networkidle", { timeout: 8_000 }).catch(() => {});
             const afterRaw = await readUnitimeScheduleFromPage(page);
             return parseUnitimeScheduleRows(
               afterRaw.rows,

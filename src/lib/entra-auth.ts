@@ -1,6 +1,11 @@
 import { existsSync } from "node:fs";
-import type { Cookie, ElementHandle, Page } from "puppeteer-core";
-import { cleanEnvValue, openBrowserSession } from "./browser.js";
+import {
+  cleanEnvValue,
+  openBrowserSession,
+  type Cookie,
+  type ElementHandle,
+  type Page,
+} from "./browser.js";
 import {
   clearMfaCooldown,
   clearServiceSessions,
@@ -390,7 +395,7 @@ async function readVisibleText(page: Page, selectors: readonly string[]): Promis
 async function readVisibleTextMatching(page: Page, pattern: RegExp): Promise<string | null> {
   try {
     return await page.evaluate(
-      (source: string, flags: string) => {
+      ({ source, flags }: { source: string; flags: string }) => {
         const re = new RegExp(source, flags);
         const isVisible = (el: Element | null): el is HTMLElement => {
           if (!el || !(el instanceof HTMLElement)) return false;
@@ -417,8 +422,7 @@ async function readVisibleTextMatching(page: Page, pattern: RegExp): Promise<str
         }
         return null;
       },
-      pattern.source,
-      pattern.flags,
+      { source: pattern.source, flags: pattern.flags },
     );
   } catch {
     return null;
@@ -431,7 +435,7 @@ async function findVisibleControlByText(
 ): Promise<ElementHandle<HTMLElement> | null> {
   try {
     const jsHandle = await page.evaluateHandle(
-      (source: string, flags: string) => {
+      ({ source, flags }: { source: string; flags: string }) => {
         const re = new RegExp(source, flags);
         const isVisible = (el: Element | null): el is HTMLElement => {
           if (!el || !(el instanceof HTMLElement)) return false;
@@ -460,8 +464,7 @@ async function findVisibleControlByText(
         }
         return null;
       },
-      pattern.source,
-      pattern.flags,
+      { source: pattern.source, flags: pattern.flags },
     );
     const el = jsHandle.asElement() as ElementHandle<HTMLElement> | null;
     if (!el) {
@@ -589,18 +592,8 @@ async function getPageSummary(page: Page): Promise<{ url: string; heading: strin
   }
 }
 
-async function collectAllBrowserCookies(page: Page, config: EntraServiceConfig): Promise<Cookie[]> {
-  const browser = page.browser();
-  if (typeof browser.cookies === "function") {
-    return browser.cookies();
-  }
-  const urls = [
-    config.loginUrl,
-    page.url(),
-    ...config.cookieDomains.map((d) => `https://${d.replace(/^\./, "")}/`),
-    "https://login.microsoftonline.com/",
-  ];
-  return page.cookies(...urls);
+async function collectAllBrowserCookies(page: Page, _config: EntraServiceConfig): Promise<Cookie[]> {
+  return page.context().cookies();
 }
 
 export function pathMatches(cookiePath: string, pathPrefix?: string): boolean {
@@ -644,7 +637,7 @@ async function tryFinishServiceSession(
   if (!config.readyUrlMatch.test(currentUrl) || isEntraHost(currentUrl)) {
     return null;
   }
-  await page.waitForNetworkIdle({ idleTime: 600, timeout: 4_000 }).catch(() => {});
+  await page.waitForLoadState("networkidle", { timeout: 4_000 }).catch(() => {});
   const settledUrl = page.url();
   if (!config.readyUrlMatch.test(settledUrl) || isEntraHost(settledUrl)) {
     return null;
@@ -734,7 +727,7 @@ async function rememberMfaDevice(
 
   try {
     const ticked = await page.evaluate(
-      (sels: string[], labelSource: string, labelFlags: string) => {
+      ({ sels, labelSource, labelFlags }: { sels: string[]; labelSource: string; labelFlags: string }) => {
         const isVisible = (el: Element | null): el is HTMLElement => {
           if (!el || !(el instanceof HTMLElement)) return false;
           const style = window.getComputedStyle(el);
@@ -766,9 +759,11 @@ async function rememberMfaDevice(
         }
         return false;
       },
-      [...REMEMBER_MFA_SELECTORS],
-      REMEMBER_MFA_LABEL.source,
-      REMEMBER_MFA_LABEL.flags,
+      {
+        sels: [...REMEMBER_MFA_SELECTORS],
+        labelSource: REMEMBER_MFA_LABEL.source,
+        labelFlags: REMEMBER_MFA_LABEL.flags,
+      },
     );
     if (ticked) recorded.done = true;
   } catch {
@@ -999,9 +994,9 @@ async function performInteractiveOrHeadlessLogin(
 
   let page: Page | undefined;
   try {
-    page = await session.browser.newPage();
+    page = await session.newPage();
     if (envCfg.headless && envCfg.password) {
-      await page.evaluateOnNewDocument(() => {
+      await page.addInitScript(() => {
         try {
           delete (window as unknown as { PublicKeyCredential?: unknown }).PublicKeyCredential;
         } catch {}
@@ -1010,7 +1005,7 @@ async function performInteractiveOrHeadlessLogin(
         } catch {}
       });
     }
-    await page.setViewport({ width: 1280, height: 900 });
+    await page.setViewportSize({ width: 1280, height: 900 });
     say(`entra: opening ${config.service} login`);
     await page.goto(config.loginUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
 

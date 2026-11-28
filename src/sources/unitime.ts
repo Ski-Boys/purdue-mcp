@@ -1,7 +1,6 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { Page } from "puppeteer-core";
-import { cleanEnvValue, openBrowserSession } from "../lib/browser.js";
+import { cleanEnvValue, openBrowserSession, type Page } from "../lib/browser.js";
 import {
   DEFAULT_ENTRA_SERVICES,
   ensureServiceSession,
@@ -446,9 +445,9 @@ export async function openAuthenticatedUnitimePage<T>(
       });
       let page: Page | undefined;
       try {
-        page = await session.browser.newPage();
+        page = await session.newPage();
         if (cleanEnvValue(process.env.PURDUE_ENTRA_PASSWORD)) {
-          await page.evaluateOnNewDocument(() => {
+          await page.addInitScript(() => {
             try {
               delete (window as unknown as { PublicKeyCredential?: unknown }).PublicKeyCredential;
             } catch {}
@@ -458,9 +457,9 @@ export async function openAuthenticatedUnitimePage<T>(
           });
         }
         if (cached.cookies.length > 0) {
-          await page
-            .setCookie(
-              ...cached.cookies.map((c) => ({
+          await session.context
+            .addCookies(
+              cached.cookies.map((c) => ({
                 name: c.name,
                 value: c.value,
                 domain: c.domain,
@@ -471,7 +470,7 @@ export async function openAuthenticatedUnitimePage<T>(
             )
             .catch(() => {});
         }
-        await page.setViewport({ width: 1280, height: 900 });
+        await page.setViewportSize({ width: 1280, height: 900 });
         await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 35_000 });
 
         const deadline = Date.now() + 18_000;
@@ -502,7 +501,7 @@ export async function openAuthenticatedUnitimePage<T>(
         }
 
         // Wait briefly for GWT RPC data (requests or rows) to settle.
-        await page.waitForNetworkIdle({ idleTime: 500, timeout: 4_000 }).catch(() => {});
+        await page.waitForLoadState("networkidle", { timeout: 4_000 }).catch(() => {});
         if (isEntraLoginUrl(page.url())) {
           throw new Error(`NEEDS_REFRESH:${sanitizeUrlForLog(page.url())}`);
         }

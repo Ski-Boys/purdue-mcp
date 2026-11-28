@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import test from "node:test";
-import { findChrome, redactCdpUrl, resolveBrowserBackend } from "../dist/lib/browser.js";
+import { redactCdpUrl, resolveBrowserBackend } from "../dist/lib/browser.js";
 
 test("resolveBrowserBackend prefers CDP when PURDUE_MCP_CDP_URL is set", () => {
   const backend = resolveBrowserBackend(
@@ -10,7 +11,7 @@ test("resolveBrowserBackend prefers CDP when PURDUE_MCP_CDP_URL is set", () => {
     },
     {
       isBinaryInstalled: () => true,
-      findChrome: () => "/usr/bin/google-chrome",
+      fileExists: () => true,
     },
   );
   assert.deepEqual(backend, {
@@ -19,21 +20,33 @@ test("resolveBrowserBackend prefers CDP when PURDUE_MCP_CDP_URL is set", () => {
   });
 });
 
-test("resolveBrowserBackend selects cloakbrowser for valid key, cached binary, or binary path", () => {
+test("resolveBrowserBackend selects cloakbrowser for valid key, cached binary, binary path, or license file", () => {
   assert.deepEqual(
     resolveBrowserBackend(
       { CLOAKBROWSER_LICENSE_KEY: "cb_test_123" },
-      { isBinaryInstalled: () => false, findChrome: () => null },
+      { isBinaryInstalled: () => false, fileExists: () => false },
     ),
-    { mode: "cloakbrowser", licenseKey: "cb_test_123", binaryPath: undefined, cached: false },
+    {
+      mode: "cloakbrowser",
+      licenseKey: "cb_test_123",
+      binaryPath: undefined,
+      cached: false,
+      hasLicenseFile: false,
+    },
   );
 
   assert.deepEqual(
     resolveBrowserBackend(
       {},
-      { isBinaryInstalled: () => true, findChrome: () => null },
+      { isBinaryInstalled: () => true, fileExists: () => false },
     ),
-    { mode: "cloakbrowser", licenseKey: undefined, binaryPath: undefined, cached: true },
+    {
+      mode: "cloakbrowser",
+      licenseKey: undefined,
+      binaryPath: undefined,
+      cached: true,
+      hasLicenseFile: false,
+    },
   );
 
   assert.deepEqual(
@@ -42,26 +55,39 @@ test("resolveBrowserBackend selects cloakbrowser for valid key, cached binary, o
       {
         fileExists: (p) => p === "/opt/cloak/chrome",
         isBinaryInstalled: () => false,
-        findChrome: () => null,
       },
     ),
-    { mode: "cloakbrowser", licenseKey: undefined, binaryPath: "/opt/cloak/chrome", cached: false },
+    {
+      mode: "cloakbrowser",
+      licenseKey: undefined,
+      binaryPath: "/opt/cloak/chrome",
+      cached: false,
+      hasLicenseFile: false,
+    },
+  );
+
+  assert.deepEqual(
+    resolveBrowserBackend(
+      { CLOAKBROWSER_CACHE_DIR: "/data/cloakbrowser" },
+      {
+        fileExists: (p) => p === join("/data/cloakbrowser", "license.key"),
+        isBinaryInstalled: () => false,
+      },
+    ),
+    {
+      mode: "cloakbrowser",
+      licenseKey: undefined,
+      binaryPath: undefined,
+      cached: false,
+      hasLicenseFile: true,
+    },
   );
 });
 
-test("resolveBrowserBackend ignores placeholder license keys and falls back cleanly", () => {
-  const withChrome = resolveBrowserBackend(
-    { CLOAKBROWSER_LICENSE_KEY: "your-key" },
-    { isBinaryInstalled: () => false, findChrome: () => "/usr/bin/chromium" },
-  );
-  assert.deepEqual(withChrome, {
-    mode: "system-chrome",
-    executablePath: "/usr/bin/chromium",
-  });
-
+test("resolveBrowserBackend ignores placeholder license keys and returns none when unconfigured", () => {
   const withNone = resolveBrowserBackend(
     { CLOAKBROWSER_LICENSE_KEY: "  placeholder  " },
-    { isBinaryInstalled: () => false, findChrome: () => null },
+    { isBinaryInstalled: () => false, fileExists: () => false },
   );
   assert.deepEqual(withNone, { mode: "none" });
 });
@@ -75,13 +101,4 @@ test("redactCdpUrl strips token query strings and userinfo", () => {
     redactCdpUrl("not a url?token=abc123&foo=bar"),
     "not a url?token=redacted&foo=bar",
   );
-});
-
-test("findChrome ignores relative LOCALAPPDATA Chrome path when LOCALAPPDATA is unset", () => {
-  const hit = findChrome(
-    { PATH: "" },
-    (p) => p === "Google\\Chrome\\Application\\chrome.exe",
-    "win32",
-  );
-  assert.equal(hit, null);
 });
