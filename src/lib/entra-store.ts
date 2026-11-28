@@ -23,6 +23,9 @@ export interface StoredCookie {
   domain: string;
   path: string;
   expires?: number;
+  httpOnly?: boolean;
+  secure?: boolean;
+  sameSite?: "Strict" | "Lax" | "None";
 }
 
 export interface StoredServiceSession {
@@ -39,6 +42,7 @@ export interface EntraStoreData {
   cooldownUntil: string | null;
   cooldownReason: string | null;
   entraPersistentExpires: string | null;
+  entraCookies?: StoredCookie[];
 }
 
 export interface EntraStoreOptions {
@@ -244,6 +248,9 @@ export function decryptStorePayload(raw: string, key: Buffer): EntraStoreData {
     cooldownReason: typeof parsed.cooldownReason === "string" ? parsed.cooldownReason : null,
     entraPersistentExpires:
       typeof parsed.entraPersistentExpires === "string" ? parsed.entraPersistentExpires : null,
+    ...(Array.isArray(parsed.entraCookies) && parsed.entraCookies.length > 0
+      ? { entraCookies: parsed.entraCookies }
+      : {}),
   };
 }
 
@@ -282,10 +289,19 @@ export function getServiceSession(
   return store.services[service] ?? null;
 }
 
+export function getEntraIdpCookies(opts: EntraStoreOptions = {}): StoredCookie[] {
+  const nowSec = (opts.now ?? Date.now)() / 1000;
+  const cookies = readEntraStore(opts).entraCookies ?? [];
+  return cookies.filter(
+    (c) => typeof c.expires !== "number" || c.expires <= 0 || c.expires > nowSec,
+  );
+}
+
 export function saveServiceSession(
   session: StoredServiceSession,
   entraPersistentExpires?: string | null,
   opts: EntraStoreOptions = {},
+  entraCookies?: StoredCookie[],
 ): EntraStoreData {
   return updateEntraStore(
     (store) => ({
@@ -297,6 +313,7 @@ export function saveServiceSession(
       cooldownUntil: null,
       cooldownReason: null,
       ...(entraPersistentExpires !== undefined ? { entraPersistentExpires } : {}),
+      ...(entraCookies !== undefined ? { entraCookies } : {}),
     }),
     opts,
   );

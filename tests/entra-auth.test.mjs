@@ -21,6 +21,7 @@ import {
   getEntraStatus,
   isAuthChallengeResponse,
   isEllucianPortalUrl,
+  needsFreshTotpStep,
   sanitizeUrlForLog,
   signInName,
 } from "../dist/lib/entra-auth.js";
@@ -31,6 +32,7 @@ import {
   encryptStorePayload,
   EntraLockBusyError,
   extractEntraPersistentExpires,
+  getEntraIdpCookies,
   getMfaCooldown,
   getServiceSession,
   getStorePaths,
@@ -43,6 +45,7 @@ import {
   writeEntraStore,
 } from "../dist/lib/entra-store.js";
 import {
+  currentTotpStep,
   decodeBase32,
   generateTotp,
   normalizeTotpEnrollment,
@@ -463,4 +466,76 @@ test("chooseMfaMethodStep never falls back to other after selecting code", () =>
     chooseMfaMethodStep({ hasCodeOption: false, hasOtherOption: false }, { codeClicks: 0, otherClicks: 0 }),
     null,
   );
+});
+
+test("currentTotpStep and needsFreshTotpStep prevent TOTP replay across logins", () => {
+  const uri = "otpauth://totp/Test:replay?secret=JBSWY3DPEHPK3PXP&algorithm=SHA1&digits=6&period=30";
+  assert.equal(currentTotpStep(uri, 0), 0);
+  assert.equal(currentTotpStep(uri, 30_000), 1);
+  assert.equal(currentTotpStep(uri, 59_999), 1);
+  assert.equal(currentTotpStep(uri, 60_000), 2);
+
+  assert.equal(needsFreshTotpStep(10, 10, 20, false), true);
+  assert.equal(needsFreshTotpStep(11, 10, 20, true), true);
+  assert.equal(needsFreshTotpStep(11, 10, 3, false), true);
+  assert.equal(needsFreshTotpStep(11, 10, 15, false), false);
+  assert.equal(needsFreshTotpStep(11, null, 15, false), false);
+});
+
+test("saveServiceSession persists encrypted Entra IdP cookies and filters expired ones", () => {
+  const dir = makeTempDir();
+  try {
+    let fakeNow = 1_700_000_000_000;
+    const nowSec = fakeNow / 1000;
+    const idpCookies = [
+      {
+        name: "ESTSAUTHPERSISTENT",
+        value: "secret-estsauth-persistent-value",
+        domain: ".login.microsoftonline.com",
+        path: "/",
+        expires: nowSec + 3600,
+        httpOnly: true,
+        secure: true,
+        sameSite: "None",
+      },
+      {
+        name: "STALE_ENTRA",
+        value: "expired-cookie",
+        domain: ".login.microsoftonline.com",
+        path: "/",
+        expires: nowSec - 10,
+      },
+      {
+        name: "SESSION_ENTRA",
+        value: "session-cookie-val",
+        domain: "login.microsoftonline.com",
+        path: "/",
+      },
+    ];
+    saveServiceSession(
+      {
+        service: "banner",
+        cookieHeader: "JSESSIONID=abc",
+        cookies: [{ name: "JSESSIONID", value: "abc", domain: "apps.mypurdue.purdue.edu", path: "/" }],
+        origin: "https://apps.mypurdue.purdue.edu",
+        capturedAt: new Date(fakeNow).toISOString(),
+      },
+      new Date((nowSec + 3600) * 1000).toISOString(),
+      { dir, now: () => fakeNow },
+      idpCookies,
+    );
+
+    const { storeFile } = getStorePaths({ dir });
+    const rawCipher = readFileSync(storeFile, "utf8");
+    assert.equal(rawCipher.includes("secret-estsauth-persistent-value"), false);
+
+    const loaded = getEntraIdpCookies({ dir, now: () => fakeNow });
+    assert.deepEqual(
+      loaded.map((c) => c.name),
+      ["ESTSAUTHPERSISTENT", "SESSION_ENTRA"],
+    );
+    assert.equal(loaded[0]?.sameSite, "None");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

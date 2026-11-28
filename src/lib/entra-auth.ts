@@ -11,6 +11,7 @@ import {
   clearMfaCooldown,
   clearServiceSessions,
   extractEntraPersistentExpires,
+  getEntraIdpCookies,
   getMfaCooldown,
   getServiceSession,
   getStorePaths,
@@ -21,7 +22,7 @@ import {
   type EntraStoreOptions,
   type StoredCookie,
 } from "./entra-store.js";
-import { generateTotp, normalizeTotpEnrollment, secondsUntilFreshCode } from "./totp.js";
+import { currentTotpStep, generateTotp, normalizeTotpEnrollment, secondsUntilFreshCode } from "./totp.js";
 
 export type EntraServiceId = "banner" | "syllabus" | "unitime" | "selfservice";
 
@@ -136,7 +137,15 @@ const MFA_CODE_SUBMIT_SELECTORS = [
   'input[type="submit"]',
   'button[type="submit"]',
 ] as const;
-const MFA_CODE_ERROR_SELECTOR = "#idSpan_SAOTCC_Error_OTC";
+const MFA_CODE_ERROR_SELECTORS = [
+  "#idSpan_SAOTCC_Error_OTC",
+  "#idDiv_SAOTCC_ErrorMsg_OTC",
+  "#idDiv_SAOTCC_Error_OTC",
+  '.alert-error[role="alert"]',
+  '.error[role="alert"]',
+] as const;
+const ENTRA_COOKIE_DOMAINS = ["login.microsoftonline.com", "login.microsoft.com"] as const;
+let lastSubmittedTotpStep: number | null = null;
 const REMEMBER_MFA_SELECTORS = ["#idChkBx_SAOTCAS_TD", "#idChkBx_SAOTCC_TD"] as const;
 const REMEMBER_MFA_LABEL = /don.t ask again/i;
 const USE_PASSWORD_LABEL = /^use (?:my|your) password(?: instead)?$/i;
@@ -631,6 +640,30 @@ export function toStoredCookies(
   return out;
 }
 
+function extractEntraIdpCookies(allCookies: ReadonlyArray<Cookie>): StoredCookie[] {
+  const seen = new Set<string>();
+  const out: StoredCookie[] = [];
+  for (const c of allCookies) {
+    if (!domainMatches(c.domain, ENTRA_COOKIE_DOMAINS)) continue;
+    const key = `${c.name}\0${c.domain}\0${c.path}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      name: c.name,
+      value: c.value,
+      domain: c.domain,
+      path: c.path,
+      ...(typeof c.expires === "number" && c.expires > 0 ? { expires: c.expires } : {}),
+      ...(typeof c.httpOnly === "boolean" ? { httpOnly: c.httpOnly } : {}),
+      ...(typeof c.secure === "boolean" ? { secure: c.secure } : {}),
+      ...(c.sameSite === "Strict" || c.sameSite === "Lax" || c.sameSite === "None"
+        ? { sameSite: c.sameSite }
+        : {}),
+    });
+  }
+  return out;
+}
+
 async function tryFinishServiceSession(
   page: Page,
   config: EntraServiceConfig,
@@ -652,6 +685,7 @@ async function tryFinishServiceSession(
   if (serviceCookies.length === 0 || !cookieHeader) return null;
 
   const persistentExpires = extractEntraPersistentExpires(allCookies);
+  const entraCookies = extractEntraIdpCookies(allCookies);
   const result: EntraSession = {
     service: config.service,
     cookieHeader,
@@ -659,7 +693,12 @@ async function tryFinishServiceSession(
     origin: new URL(settledUrl).origin,
     capturedAt: new Date().toISOString(),
   };
-  saveServiceSession(result, persistentExpires, storeOpts);
+  saveServiceSession(
+    result,
+    persistentExpires,
+    storeOpts,
+    entraCookies.length ? entraCookies : undefined,
+  );
   say(`entra: ${config.service} authenticated (${serviceCookies.length} cookies)`);
   return result;
 }
@@ -897,7 +936,7 @@ async function enterCredentials(
       if (config.readyUrlMatch.test(page.url()) && !isEntraHost(page.url())) {
         return false;
       }
-      if (config.service === "banner" && isEllucianPortalUrl(page.url())) {
+      if ((config.service === "banner" || config.service === "selfservice") && isEllucianPortalUrl(page.url())) {
         return false;
       }
       const userErr = await readVisibleText(page, ["#usernameError"]);
@@ -942,6 +981,21 @@ async function enterCredentials(
     }
   }
   return false;
+}
+
+/** True when submitting a TOTP code now should wait for the next time step (retry, expiring, or already used). */
+export function needsFreshTotpStep(
+  currentStep: number,
+  lastSubmittedStep: number | null,
+  remainingSec: number,
+  isRetry: boolean,
+  minLifetimeSec = MIN_CODE_LIFETIME_S,
+): boolean {
+  return (
+    isRetry ||
+    remainingSec < minLifetimeSec ||
+    (lastSubmittedStep !== null && currentStep === lastSubmittedStep)
+  );
 }
 
 export type MfaMethodStep = "code" | "other";
@@ -1065,6 +1119,25 @@ async function performInteractiveOrHeadlessLogin(
 
   let page: Page | undefined;
   try {
+    if (session.engine === "cdp") {
+      const cachedIdpCookies = getEntraIdpCookies(opts.storeOpts);
+      if (cachedIdpCookies.length > 0) {
+        await session.context
+          .addCookies(
+            cachedIdpCookies.map((c) => ({
+              name: c.name,
+              value: c.value,
+              domain: c.domain,
+              path: c.path || "/",
+              ...(typeof c.expires === "number" && c.expires > 0 ? { expires: c.expires } : {}),
+              ...(typeof c.httpOnly === "boolean" ? { httpOnly: c.httpOnly } : {}),
+              ...(typeof c.secure === "boolean" ? { secure: c.secure } : {}),
+              ...(c.sameSite ? { sameSite: c.sameSite } : {}),
+            })),
+          )
+          .catch(() => {});
+      }
+    }
     page = await session.newPage();
     if (envCfg.headless && envCfg.password) {
       await page.addInitScript(() => {
@@ -1087,9 +1160,9 @@ async function performInteractiveOrHeadlessLogin(
     if (immediate) return immediate;
 
     let bannerRevisited = false;
-    if (config.service === "banner" && isEllucianPortalUrl(page.url())) {
+    if ((config.service === "banner" || config.service === "selfservice") && isEllucianPortalUrl(page.url())) {
       bannerRevisited = true;
-      say("entra: landed on myPurdue portal; opening Banner 9");
+      say(`entra: landed on myPurdue portal; opening ${config.service}`);
       await page.goto(config.loginUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
       const afterBounce = await tryFinishServiceSession(page, config, say, opts.storeOpts);
       if (afterBounce) return afterBounce;
@@ -1119,7 +1192,7 @@ async function performInteractiveOrHeadlessLogin(
 
     // Phase 2: bounded handleMFA polling loop (2s rhythm, matching purdue-sso.ts).
     const mfaStartedAt = Date.now();
-    const deadline = mfaStartedAt + (envCfg.headless ? HEADLESS_AUTH_WINDOW_MS : MFA_APPROVAL_WINDOW_MS);
+    let deadline = mfaStartedAt + (envCfg.headless ? HEADLESS_AUTH_WINDOW_MS : MFA_APPROVAL_WINDOW_MS);
     const mfaMethodState: MfaMethodSelectionState = { codeClicks: 0, otherClicks: 0 };
     const rememberedFlag = { done: false };
     let passwordSwitches = 0;
@@ -1137,9 +1210,9 @@ async function performInteractiveOrHeadlessLogin(
       const currentUrl = page.url();
       lastUrl = currentUrl;
 
-      if (config.service === "banner" && !bannerRevisited && isEllucianPortalUrl(currentUrl)) {
+      if ((config.service === "banner" || config.service === "selfservice") && !bannerRevisited && isEllucianPortalUrl(currentUrl)) {
         bannerRevisited = true;
-        say("entra: landed on myPurdue portal; opening Banner 9");
+        say(`entra: landed on myPurdue portal; opening ${config.service}`);
         await page.goto(config.loginUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
         await sleep(500);
         continue;
@@ -1249,15 +1322,19 @@ async function performInteractiveOrHeadlessLogin(
             if (mfaCodeAttempts > 0) {
               if (awaitingMfaCodeSettle) {
                 awaitingMfaCodeSettle = false;
-              } else if (await anyVisible(page, [MFA_CODE_ERROR_SELECTOR])) {
-                if (mfaCodeAttempts >= MAX_MFA_CODE_ATTEMPTS) {
-                  setMfaCooldown("TOTP verification failed after 3 attempts", opts.storeOpts);
-                  throw new EntraAuthRequiredError(
-                    "AUTH_FAILED",
-                    "Entra TOTP verification failed after 3 attempts. Check PURDUE_ENTRA_TOTP_SECRET.",
-                  );
+              } else {
+                const codeErr = await readVisibleText(page, MFA_CODE_ERROR_SELECTORS);
+                if (codeErr) {
+                  say(`entra: TOTP error: ${codeErr.slice(0, 120)}`);
+                  if (mfaCodeAttempts >= MAX_MFA_CODE_ATTEMPTS) {
+                    setMfaCooldown("TOTP verification failed after 3 attempts", opts.storeOpts);
+                    throw new EntraAuthRequiredError(
+                      "AUTH_FAILED",
+                      "Entra TOTP verification failed after 3 attempts. Check PURDUE_ENTRA_TOTP_SECRET.",
+                    );
+                  }
+                  shouldSubmit = true;
                 }
-                shouldSubmit = true;
               }
             }
 
@@ -1265,19 +1342,30 @@ async function performInteractiveOrHeadlessLogin(
               await assertExpectedMicrosoftAccount(page, expectedEmail);
               await rememberMfaDevice(page, envCfg.rememberMfa, rememberedFlag);
               const isRetry = mfaCodeAttempts > 0;
+              const stepNow = currentTotpStep(envCfg.totpUri);
               const remaining = secondsUntilFreshCode(envCfg.totpUri);
-              if (isRetry || remaining < MIN_CODE_LIFETIME_S) {
-                say(`entra: waiting ${Math.ceil(remaining) + 1}s for fresh TOTP code`);
-                await sleep(Math.ceil(remaining * 1000) + 100);
-              }
-              const code = generateTotp(envCfg.totpUri);
-              mfaCodeAttempts += 1;
-              awaitingMfaCodeSettle = isRetry;
-              say(`entra: submitting TOTP code (attempt ${mfaCodeAttempts}/${MAX_MFA_CODE_ATTEMPTS})`);
-              await fillHandle(page, codeInput, code);
-              const submitted = await clickWhenReady(page, MFA_CODE_SUBMIT_SELECTORS, 3_000);
-              if (!submitted) {
-                await codeInput.press("Enter").catch(() => {});
+              let freshInput: ElementHandle<HTMLElement> | null = null;
+              try {
+                if (needsFreshTotpStep(stepNow, lastSubmittedTotpStep, remaining, isRetry)) {
+                  const waitMs = Math.ceil(remaining * 1000) + 150;
+                  say(`entra: waiting ${Math.ceil(remaining) + 1}s for fresh TOTP code`);
+                  deadline += waitMs;
+                  await sleep(waitMs);
+                  freshInput = await findVisibleHandle(page, MFA_CODE_SELECTORS);
+                }
+                const targetInput = freshInput ?? codeInput;
+                const code = generateTotp(envCfg.totpUri);
+                lastSubmittedTotpStep = currentTotpStep(envCfg.totpUri);
+                mfaCodeAttempts += 1;
+                awaitingMfaCodeSettle = true;
+                say(`entra: submitting TOTP code (attempt ${mfaCodeAttempts}/${MAX_MFA_CODE_ATTEMPTS})`);
+                await fillHandle(page, targetInput, code);
+                const submitted = await clickWhenReady(page, MFA_CODE_SUBMIT_SELECTORS, 3_000);
+                if (!submitted) {
+                  await targetInput.press("Enter").catch(() => {});
+                }
+              } finally {
+                await freshInput?.dispose().catch(() => {});
               }
             }
           }

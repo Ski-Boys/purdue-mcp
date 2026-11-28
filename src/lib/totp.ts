@@ -157,6 +157,12 @@ export function parseTotpUri(uriOrSecret: string): ParsedTotpUri {
   return { secret, secretBytes, algorithm, digits, period, issuer, label };
 }
 
+/** Return the current RFC 6238 TOTP time-step counter for `uri` at `now` ms. */
+export function currentTotpStep(uri: string, now: number = Date.now()): number {
+  const { period } = parseTotpUri(uri);
+  return Math.floor(now / 1000 / period);
+}
+
 /**
  * Seconds remaining in the current TOTP time step before a fresh code is generated.
  * `now` is Unix epoch time in milliseconds (defaults to `Date.now()`).
