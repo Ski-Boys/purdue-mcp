@@ -421,9 +421,9 @@ async function openAuthenticatedUnitimePage<T>(
   fn: (page: Page) => Promise<T>,
 ): Promise<T> {
   return withUnitimeLock(async () => {
-    await ensureServiceSession(UNITIME_CONFIG);
+    let authSession = await ensureServiceSession(UNITIME_CONFIG);
 
-    const runOnce = async (): Promise<T> => {
+    const runOnce = async (cached: typeof authSession): Promise<T> => {
       const { profileDir } = getStorePaths();
       const session = await openBrowserSession({
         headless: true,
@@ -443,14 +443,36 @@ async function openAuthenticatedUnitimePage<T>(
             } catch {}
           });
         }
+        if (cached.cookies.length > 0) {
+          await page
+            .setCookie(
+              ...cached.cookies.map((c) => ({
+                name: c.name,
+                value: c.value,
+                domain: c.domain,
+                path: c.path || "/",
+                secure: true,
+                ...(typeof c.expires === "number" && c.expires > 0 ? { expires: c.expires } : {}),
+              })),
+            )
+            .catch(() => {});
+        }
         await page.setViewport({ width: 1280, height: 900 });
         await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 35_000 });
 
         const deadline = Date.now() + 18_000;
+        let authStallStart = 0;
         while (Date.now() < deadline) {
           if (isEntraLoginUrl(page.url())) {
-            throw new Error(`NEEDS_REFRESH:${sanitizeUrlForLog(page.url())}`);
+            if (!authStallStart) authStallStart = Date.now();
+            // Allow automatic CAS/Entra SAML bounces up to 7s before forcing refresh.
+            if (Date.now() - authStallStart > 7_000) {
+              throw new Error(`NEEDS_REFRESH:${sanitizeUrlForLog(page.url())}`);
+            }
+            await new Promise((r) => setTimeout(r, 400));
+            continue;
           }
+          authStallStart = 0;
           const ready = await page
             .evaluate(() => {
               const txt = document.body?.innerText || "";
@@ -479,11 +501,11 @@ async function openAuthenticatedUnitimePage<T>(
     };
 
     try {
-      return await runOnce();
+      return await runOnce(authSession);
     } catch (err) {
       if (err instanceof Error && err.message.startsWith("NEEDS_REFRESH:")) {
-        await ensureServiceSession(UNITIME_CONFIG, { forceRefresh: true });
-        return await runOnce();
+        authSession = await ensureServiceSession(UNITIME_CONFIG, { forceRefresh: true });
+        return await runOnce(authSession);
       }
       throw err;
     }
