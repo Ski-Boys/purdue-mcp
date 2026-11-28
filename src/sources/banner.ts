@@ -925,6 +925,58 @@ async function fetchSectionDetailHtml(
   return res.text();
 }
 
+/** Fetch live Banner 9 sections for a subject/course/term (reused by availability and planner). */
+export async function fetchBannerCourseSections(
+  subject: string,
+  number: string,
+  term?: string,
+  pageSize = 60,
+): Promise<{ term: BannerTerm; sections: BannerSection[]; totalCount: number }> {
+  const { term: t } = await resolveTerm(term);
+  if (!t) {
+    throw new Error(`Unknown term "${term ?? ""}". Call banner_terms.`);
+  }
+  const subj = subject.trim().toUpperCase();
+  const num = padCourseNumber(number);
+  const resp = await withBannerLock(async () => {
+    await selectSearchTerm(t.code);
+    const qs = new URLSearchParams({
+      txt_subject: subj,
+      txt_courseNumber: num,
+      txt_term: t.code,
+      startDatepicker: "",
+      endDatepicker: "",
+      pageOffset: "0",
+      pageMaxSize: String(Math.max(pageSize, 60)),
+      sortColumn: "subjectDescription",
+      sortDirection: "asc",
+    });
+    return publicBannerGetJson<BannerSearchResponse>(`searchResults/searchResults?${qs}`);
+  });
+  const sections = resp.data ?? [];
+  return {
+    term: t,
+    sections,
+    totalCount: resp.totalCount ?? sections.length,
+  };
+}
+
+/** Fetch prerequisites and restrictions text for a specific Banner CRN. */
+export async function fetchBannerSectionRestrictions(
+  termCode: string,
+  crn: string,
+): Promise<{ prerequisites: string; restrictions: string }> {
+  const cleanCrn = crn.trim();
+  const [prereqHtml, restrictHtml] = await Promise.all([
+    fetchSectionDetailHtml("getSectionPrerequisites", termCode, cleanCrn),
+    fetchSectionDetailHtml("getRestrictions", termCode, cleanCrn),
+  ]);
+  return {
+    prerequisites: cleanBannerHtml(prereqHtml, 1200),
+    restrictions: cleanBannerHtml(restrictHtml, 1200),
+  };
+}
+
 async function bannerAuthGetJson<T = unknown>(path: string): Promise<T | null> {
   return withBannerAuthLock(async () => {
     const res = await authenticatedFetch(BANNER_CONFIG, `${BASE}/${path}`, {
@@ -991,37 +1043,23 @@ export function registerBanner(server: McpServer) {
     },
     async ({ subject, number, term, open_only, limit }): Promise<ToolResult> =>
       runWithEntraHandling("Purdue Banner", async () => {
-        const { term: t } = await resolveTerm(term);
-        if (!t) return text(`Unknown term "${term ?? ""}". Call banner_terms.`, true);
-
         const subj = subject.trim().toUpperCase();
         const num = padCourseNumber(number);
         const cap = limit ?? 25;
+        const { term: t, sections, totalCount } = await fetchBannerCourseSections(
+          subj,
+          num,
+          term,
+          cap,
+        );
 
-        const resp = await withBannerLock(async () => {
-          await selectSearchTerm(t.code);
-          const qs = new URLSearchParams({
-            txt_subject: subj,
-            txt_courseNumber: num,
-            txt_term: t.code,
-            startDatepicker: "",
-            endDatepicker: "",
-            pageOffset: "0",
-            pageMaxSize: String(Math.max(cap, 60)),
-            sortColumn: "subjectDescription",
-            sortDirection: "asc",
-          });
-          return publicBannerGetJson<BannerSearchResponse>(`searchResults/searchResults?${qs}`);
-        });
-
-        const sections = resp.data ?? [];
         return text(
           formatBannerSearchResults({
             subject: subj,
             number: num,
             termName: t.name,
             sections,
-            totalCount: resp.totalCount ?? sections.length,
+            totalCount,
             openOnly: open_only,
             limit: cap,
           }),

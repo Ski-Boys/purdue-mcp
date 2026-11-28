@@ -14,7 +14,7 @@ import { runWithEntraHandling } from "./banner.js";
 
 export const UNITIME_CONFIG = DEFAULT_ENTRA_SERVICES.unitime;
 
-const UNITIME_BASE = "https://timetable.mypurdue.purdue.edu/Timetabling";
+export const UNITIME_BASE = "https://timetable.mypurdue.purdue.edu/Timetabling";
 const CACHE_TTL_MS = 2 * 60 * 1000;
 
 export interface UnitimeSession {
@@ -397,6 +397,20 @@ async function withUnitimeLock<T>(fn: () => Promise<T>): Promise<T> {
 
 const unitimeCache = new Map<string, { value: string; expiresAt: number }>();
 
+/** Clear cached UniTime read outputs globally or for a specific term after a write. */
+export function invalidateUnitimeCache(termCode?: string): void {
+  if (!termCode) {
+    unitimeCache.clear();
+    return;
+  }
+  const needle = `:${termCode}`;
+  for (const key of [...unitimeCache.keys()]) {
+    if (key === "sessions" || key.includes(needle)) {
+      unitimeCache.delete(key);
+    }
+  }
+}
+
 async function withUnitimeCache(key: string, fn: () => Promise<string>): Promise<string> {
   const hit = unitimeCache.get(key);
   if (hit && hit.expiresAt > Date.now()) {
@@ -416,7 +430,7 @@ function isEntraLoginUrl(url: string): boolean {
   }
 }
 
-async function openAuthenticatedUnitimePage<T>(
+export async function openAuthenticatedUnitimePage<T>(
   targetUrl: string,
   fn: (page: Page) => Promise<T>,
 ): Promise<T> {
@@ -551,7 +565,7 @@ async function readUnitimeSessionsFromPage(page: Page): Promise<UnitimeSession[]
   return parseUnitimeSessions(rawRows);
 }
 
-async function resolveUnitimeTerm(
+export async function resolveUnitimeTerm(
   input: string | undefined,
   preferMode: "requests" | "sectioning",
 ): Promise<{ termCode: string; sessions: UnitimeSession[] }> {
@@ -564,6 +578,137 @@ async function resolveUnitimeTerm(
     throw new Error(`Unknown UniTime session "${input ?? ""}". Call unitime_sessions to list valid sessions.`);
   }
   return { termCode: picked, sessions };
+}
+
+/** Extract Course Requests DOM entries from an already-opened UniTime `/requests` page. */
+export async function readCourseRequestsFromPage(page: Page): Promise<RawCourseRequestsDom> {
+  // Wait up to 8s for Priority rows to populate if GWT finishes rendering lazily.
+  const waitEnd = Date.now() + 8_000;
+  while (Date.now() < waitEnd) {
+    const count = await page
+      .evaluate(() => document.querySelectorAll("input[type=text]").length)
+      .catch(() => 0);
+    if (count >= 4) break;
+    await new Promise((r) => setTimeout(r, 350));
+  }
+  await new Promise((r) => setTimeout(r, 400));
+
+  return page.evaluate((): RawCourseRequestsDom => {
+    const bodyLines = (document.body?.innerText || "")
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const sessionLine =
+      bodyLines.find((l) => /^Session:/i.test(l))?.replace(/^Session:\s*/i, "") ?? "";
+    const creditLine = bodyLines
+      .find((l) => /^Total Credit:/i.test(l))
+      ?.replace(/^Total Credit:\s*/i, "");
+
+    const entries: RawCourseRequestInputEntry[] = [];
+    const inputs = [...document.querySelectorAll('input[type="text"]')].filter((el) => {
+      const rect = el.getBoundingClientRect();
+      return rect.width > 10 && rect.height > 5;
+    }) as HTMLInputElement[];
+
+    let inSubstitutes = false;
+    let subIdx = 0;
+    for (const inp of inputs) {
+      let label = "";
+      let cur: HTMLElement | null = inp.parentElement;
+      for (let depth = 0; depth < 6 && cur; depth++) {
+        const prev = cur.previousElementSibling;
+        if (prev) {
+          const prevText = (prev.textContent ?? "").replace(/\s+/g, " ").trim();
+          const m = prevText.match(/\b(\d+\.\s*(?:Priority|Alternative|Alt|Substitute))\b/i);
+          if (m) {
+            label = m[1];
+            break;
+          }
+        }
+        const ownText = (cur.textContent ?? "").replace(/\s+/g, " ").trim();
+        if (/Substitute Course Requests/i.test(ownText)) {
+          inSubstitutes = true;
+        }
+        const tr = cur.closest("tr");
+        if (tr && !tr.querySelector("table table")) {
+          const trText = (tr.cells?.[0]?.textContent ?? "").replace(/\s+/g, " ").trim();
+          const m2 = trText.match(/\b(\d+\.\s*(?:Priority|Alternative|Alt|Substitute))\b/i);
+          if (m2) {
+            label = m2[1];
+            break;
+          }
+        }
+        cur = cur.parentElement;
+      }
+
+      if (!label && inSubstitutes) {
+        subIdx += 1;
+        label = `${subIdx}. Substitute`;
+      }
+      if (/Substitute/i.test(label)) inSubstitutes = true;
+
+      const rowTr = inp.closest("tr");
+      const checkbox = rowTr?.querySelector('input[type="checkbox"]') as HTMLInputElement | null;
+      entries.push({
+        slotLabel: label || `${entries.length + 1}. Slot`,
+        value: inp.value ?? "",
+        waitlist: Boolean(checkbox?.checked),
+      });
+    }
+
+    return { session: sessionLine, entries, totalCredits: creditLine };
+  });
+}
+
+export interface RawUnitimeScheduleDom {
+  session: string;
+  rows: string[][];
+  approvalsNote: string[];
+  statusMessages: string[];
+}
+
+/** Extract Scheduling Assistant class rows & messages from an already-opened `/sectioning` page. */
+export async function readUnitimeScheduleFromPage(page: Page): Promise<RawUnitimeScheduleDom> {
+  const deadline = Date.now() + 8_000;
+  while (Date.now() < deadline) {
+    const hasTable = await page
+      .evaluate(() => /List of Classes|Time Grid|Course Requests/i.test(document.body?.innerText || ""))
+      .catch(() => false);
+    if (hasTable) break;
+    await new Promise((r) => setTimeout(r, 350));
+  }
+  await new Promise((r) => setTimeout(r, 500));
+
+  return page.evaluate(() => {
+    const bodyLines = (document.body?.innerText || "")
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const session =
+      bodyLines.find((l) => /^Session:/i.test(l))?.replace(/^Session:\s*/i, "") ?? "";
+
+    const rows: string[][] = [];
+    for (const tr of document.querySelectorAll("tr")) {
+      const cells = [...tr.children]
+        .filter((c) => c.tagName === "TD")
+        .map((c) => (c.textContent ?? "").replace(/\s+/g, " ").trim());
+      if (cells.length < 7) continue;
+      const sIdx = /^[A-Z]{2,6}$/.test(cells[0]) ? 0 : /^[A-Z]{2,6}$/.test(cells[1]) ? 1 : -1;
+      if (sIdx !== -1 && /^\d{3,5}/.test(cells[sIdx + 1] ?? "")) {
+        rows.push(cells);
+      }
+    }
+
+    const approvalsIdx = bodyLines.findIndex((l) => /^Approval Requests$/i.test(l));
+    const approvalsNote =
+      approvalsIdx >= 0
+        ? bodyLines.slice(approvalsIdx + 1, approvalsIdx + 4).filter((l) => !/^Show /i.test(l))
+        : [];
+    const statusMessages = bodyLines.filter((l) =>
+      /not available|no classes|schedules will be released|no academic session/i.test(l),
+    );
+    return { session, rows, approvalsNote, statusMessages };
+  });
 }
 
 function formatCourseRequests(parsed: ParsedCourseRequests): string {
@@ -712,85 +857,7 @@ export function registerUnitime(server: McpServer): void {
         const out = await withUnitimeCache(`requests:${termCode}`, async () => {
           const dom = await openAuthenticatedUnitimePage(
             `${UNITIME_BASE}/requests?term=${encodeURIComponent(termCode)}`,
-            async (page) => {
-              // Wait up to 8s for Priority rows to populate if GWT finishes rendering lazily.
-              const waitEnd = Date.now() + 8_000;
-              while (Date.now() < waitEnd) {
-                const count = await page
-                  .evaluate(() => document.querySelectorAll("input[type=text]").length)
-                  .catch(() => 0);
-                if (count >= 4) break;
-                await new Promise((r) => setTimeout(r, 350));
-              }
-              await new Promise((r) => setTimeout(r, 400));
-
-              return page.evaluate((): RawCourseRequestsDom => {
-                const bodyLines = (document.body?.innerText || "")
-                  .split("\n")
-                  .map((l) => l.trim())
-                  .filter(Boolean);
-                const sessionLine =
-                  bodyLines.find((l) => /^Session:/i.test(l))?.replace(/^Session:\s*/i, "") ?? "";
-                const creditLine = bodyLines
-                  .find((l) => /^Total Credit:/i.test(l))
-                  ?.replace(/^Total Credit:\s*/i, "");
-
-                const entries: RawCourseRequestInputEntry[] = [];
-                const inputs = [...document.querySelectorAll('input[type="text"]')].filter((el) => {
-                  const rect = el.getBoundingClientRect();
-                  return rect.width > 10 && rect.height > 5;
-                }) as HTMLInputElement[];
-
-                let inSubstitutes = false;
-                let subIdx = 0;
-                for (const inp of inputs) {
-                  let label = "";
-                  // Walk up up to 4 ancestor rows/panels to find the slot label ("1. Priority", "1. Alternative", "1. Substitute").
-                  let cur: HTMLElement | null = inp.parentElement;
-                  for (let depth = 0; depth < 6 && cur; depth++) {
-                    const prev = cur.previousElementSibling;
-                    if (prev) {
-                      const prevText = (prev.textContent ?? "").replace(/\s+/g, " ").trim();
-                      const m = prevText.match(/\b(\d+\.\s*(?:Priority|Alternative|Alt|Substitute))\b/i);
-                      if (m) {
-                        label = m[1];
-                        break;
-                      }
-                    }
-                    const ownText = (cur.textContent ?? "").replace(/\s+/g, " ").trim();
-                    if (/Substitute Course Requests/i.test(ownText)) {
-                      inSubstitutes = true;
-                    }
-                    const tr = cur.closest("tr");
-                    if (tr && !tr.querySelector("table table")) {
-                      const trText = (tr.cells?.[0]?.textContent ?? "").replace(/\s+/g, " ").trim();
-                      const m2 = trText.match(/\b(\d+\.\s*(?:Priority|Alternative|Alt|Substitute))\b/i);
-                      if (m2) {
-                        label = m2[1];
-                        break;
-                      }
-                    }
-                    cur = cur.parentElement;
-                  }
-
-                  if (!label && inSubstitutes) {
-                    subIdx += 1;
-                    label = `${subIdx}. Substitute`;
-                  }
-                  if (/Substitute/i.test(label)) inSubstitutes = true;
-
-                  const rowTr = inp.closest("tr");
-                  const checkbox = rowTr?.querySelector('input[type="checkbox"]') as HTMLInputElement | null;
-                  entries.push({
-                    slotLabel: label || `${entries.length + 1}. Slot`,
-                    value: inp.value ?? "",
-                    waitlist: Boolean(checkbox?.checked),
-                  });
-                }
-
-                return { session: sessionLine, entries, totalCredits: creditLine };
-              });
-            },
+            readCourseRequestsFromPage,
           );
           return formatCourseRequests(parseCourseRequestsData(dom));
         });
@@ -894,48 +961,7 @@ export function registerUnitime(server: McpServer): void {
         const out = await withUnitimeCache(`schedule:${termCode}`, async () => {
           const raw = await openAuthenticatedUnitimePage(
             `${UNITIME_BASE}/sectioning?term=${encodeURIComponent(termCode)}`,
-            async (page) => {
-              const deadline = Date.now() + 8_000;
-              while (Date.now() < deadline) {
-                const hasTable = await page
-                  .evaluate(() => /List of Classes|Time Grid|Course Requests/i.test(document.body?.innerText || ""))
-                  .catch(() => false);
-                if (hasTable) break;
-                await new Promise((r) => setTimeout(r, 350));
-              }
-              await new Promise((r) => setTimeout(r, 500));
-
-              return page.evaluate(() => {
-                const bodyLines = (document.body?.innerText || "")
-                  .split("\n")
-                  .map((l) => l.trim())
-                  .filter(Boolean);
-                const session =
-                  bodyLines.find((l) => /^Session:/i.test(l))?.replace(/^Session:\s*/i, "") ?? "";
-
-                const rows: string[][] = [];
-                for (const tr of document.querySelectorAll("tr")) {
-                  const cells = [...tr.children]
-                    .filter((c) => c.tagName === "TD")
-                    .map((c) => (c.textContent ?? "").replace(/\s+/g, " ").trim());
-                  if (cells.length < 7) continue;
-                  const sIdx = /^[A-Z]{2,6}$/.test(cells[0]) ? 0 : /^[A-Z]{2,6}$/.test(cells[1]) ? 1 : -1;
-                  if (sIdx !== -1 && /^\d{3,5}/.test(cells[sIdx + 1] ?? "")) {
-                    rows.push(cells);
-                  }
-                }
-
-                const approvalsIdx = bodyLines.findIndex((l) => /^Approval Requests$/i.test(l));
-                const approvalsNote =
-                  approvalsIdx >= 0
-                    ? bodyLines.slice(approvalsIdx + 1, approvalsIdx + 4).filter((l) => !/^Show /i.test(l))
-                    : [];
-                const statusMessages = bodyLines.filter((l) =>
-                  /not available|no classes|schedules will be released|no academic session/i.test(l),
-                );
-                return { session, rows, approvalsNote, statusMessages };
-              });
-            },
+            readUnitimeScheduleFromPage,
           );
           return formatUnitimeSchedule(
             parseUnitimeScheduleRows(raw.rows, raw.session || termCode, raw.approvalsNote, raw.statusMessages),

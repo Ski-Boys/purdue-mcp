@@ -21,6 +21,8 @@ import { registerGrades } from "./sources/grades.js";
 import { registerCampus } from "./sources/campus.js";
 import { registerUnitime } from "./sources/unitime.js";
 import { registerStudentProfile } from "./sources/student-profile.js";
+import { registerSchedulePlanner } from "./sources/schedule-planner.js";
+import { registerUnitimeWrite } from "./sources/unitime-write.js";
 
 const DEFAULT_TOOL_ANNOTATIONS = {
   readOnlyHint: true,
@@ -41,8 +43,10 @@ export const INSTRUCTIONS = [
   "  end-of-term block. upcoming_exams(courses) answers 'what should I study now'.",
   "Registration & Personal Banner 9 (LIVE seats + strictly read-only personal data, Entra SSO authenticated):",
   "  course_availability, section_details, banner_terms, my_schedule, my_registration_status, my_student_profile.",
-  "UniTime Scheduling (strictly read-only Course Request Form, Advisor Recommendations & Schedule, Entra SSO authenticated):",
-  "  unitime_sessions, my_course_requests, my_advisor_recommendations, my_unitime_schedule.",
+  "UniTime Scheduling & Guarded Two-Phase Registration (Entra SSO authenticated, zero standalone drops):",
+  "  Read-only: unitime_sessions, my_course_requests, my_advisor_recommendations, my_unitime_schedule, my_unitime_preferences, plan_schedule.",
+  "  Two-phase writes (requires PURDUE_MCP_ALLOW_WRITES=true and single-use confirm_token from preview_*):",
+  "  preview_course_requests -> apply_course_requests, preview_schedule_change -> apply_schedule_change (add_course or atomic swap_section only).",
   "Syllabi (Simple Syllabus, strictly read-only, Entra SSO authenticated): course_syllabus.",
   "Campus life: search_events (official university calendar), purdue_news.",
   "Huddle (student-posted flyers -- callouts, free food, tryouts the calendars miss): huddle_events.",
@@ -73,12 +77,12 @@ export const INSTRUCTIONS = [
 /** One fully-registered server. Callers own the transport. */
 export function createServer(): McpServer {
   const server = new McpServer(
-    { name: "purdue-mcp", version: "0.8.0" },
+    { name: "purdue-mcp", version: "0.9.0" },
     { instructions: INSTRUCTIONS },
   );
 
-  // Every tool exposed by purdue-mcp is strictly read-only; apply default MCP
-  // ToolAnnotations uniformly while preserving any tool-specific annotations.
+  // Default tools to read-only MCP ToolAnnotations while allowing guarded write tools
+  // (e.g. apply_course_requests / apply_schedule_change) to explicitly mark readOnlyHint: false.
   const baseRegisterTool = server.registerTool.bind(server);
   server.registerTool = ((name, config, cb) =>
     baseRegisterTool(
@@ -132,6 +136,8 @@ export function createServer(): McpServer {
   registerCampus(server);
   registerUnitime(server);
   registerStudentProfile(server);
+  registerSchedulePlanner(server);
+  registerUnitimeWrite(server);
 
   return server;
 }

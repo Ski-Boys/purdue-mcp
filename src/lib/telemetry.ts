@@ -26,6 +26,8 @@ const SENSITIVE_ATTR_SUBSTRINGS = [
   "authorization",
   "credential",
   "cdp_url",
+  "pin",
+  "confirm_token",
 ];
 
 const SECRET_ENV_KEYS = [
@@ -250,7 +252,7 @@ export class TelemetryClient {
           resource: { attributes: resourceAttributes },
           scopeSpans: [
             {
-              scope: { name: "purdue-mcp.telemetry", version: "0.7.0" },
+              scope: { name: "purdue-mcp.telemetry", version: "0.9.0" },
               spans: encodedSpans,
             },
           ],

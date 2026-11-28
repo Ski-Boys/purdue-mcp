@@ -2,9 +2,9 @@
 
 One MCP server for **Purdue University (West Lafayette) data** — dining menus, live gym and library occupancy, the course catalog, historical grade distributions, Banner 9 live seats and personal schedules, Simple Syllabus, CityBus real-time GPS & ETAs, campus closures/parking/accessibility, IT status, campus events, student orgs, library hours & workshops, athletics rosters & schedules, news, and weather. Point any MCP client (Claude Code, Claude Desktop, Cursor, …) at it and ask "what's for dinner at Wiley", "how busy is WALC", or "when's the next bus from the PMU".
 
-**58 tools across 21 sources.**
+**64 tools across 22 sources.**
 
-Most tools read public, unauthenticated Purdue data. For Banner 9 registration/schedule tools and Simple Syllabus, optional **Microsoft Entra SSO** authentication (`purdue-mcp-auth` or `PURDUE_ENTRA_*`) is supported and strictly read-only. Brightspace LMS coursework stays out of scope (use [`RohanMuppa/brightspace-mcp-server`](https://github.com/RohanMuppa/brightspace-mcp-server) for Brightspace).
+Most tools read public, unauthenticated Purdue data. For Banner 9, UniTime Scheduling, and Simple Syllabus, optional **Microsoft Entra SSO** authentication (`purdue-mcp-auth` or `PURDUE_ENTRA_*`) is supported. All read tools are strictly read-only; UniTime writes are disabled by default (`PURDUE_MCP_ALLOW_WRITES=true`), never perform standalone drops, and require a two-phase `preview_*` → `apply_*` single-use confirmation token. Brightspace LMS coursework stays out of scope (use [`RohanMuppa/brightspace-mcp-server`](https://github.com/RohanMuppa/brightspace-mcp-server) for Brightspace).
 
 > Unofficial and community-run. Not affiliated with, endorsed by, or operated by Purdue University.
 
@@ -101,6 +101,7 @@ Or configure non-interactive / TOTP-automated login via environment variables:
 | `PURDUE_ENTRA_REMEMBER_MFA` | `"true"` (default) or `"false"` — whether to check "don't ask again" on MFA/KMSI prompts. |
 | `PURDUE_ENTRA_HEADLESS` | `"true"` (default when username + password + TOTP are set) or `"false"`. |
 | `PURDUE_ENTRA_KEY` | Optional hex/base64 AES-256-GCM key override for encrypting `~/.cache/purdue-mcp/entra-session.enc.json`. |
+| `PURDUE_MCP_ALLOW_WRITES` | `"false"` (default) or `"true"` — enables guarded `apply_course_requests` and `apply_schedule_change` after explicit `preview_*` confirmation (standalone drops are never supported). |
 
 Sessions are encrypted at rest with AES-256-GCM in `~/.cache/purdue-mcp/entra-session.enc.json` (key in `~/.cache/purdue-mcp/session.key` unless `PURDUE_ENTRA_KEY` is set) with a persistent browser profile in `~/.cache/purdue-mcp/entra-profile/`. If Microsoft Authenticator number matching is required, the tool/CLI surfaces the exact 2-digit number and enforces a 5-minute cooldown between automated MFA triggers.
 
@@ -144,6 +145,12 @@ Browser-backed flows (`purdue-mcp-huddle` and `purdue-mcp-auth`) resolve a brows
 | `my_course_requests` | Strictly read-only UniTime Course Request Form (CRF): priority courses, alternatives, substitutes, waitlist flags, and total credits |
 | `my_advisor_recommendations` | Strictly read-only UniTime Advisor Course Recommendations, notes, credit hours, and key dates (PIN redacted by default) |
 | `my_unitime_schedule` | Strictly read-only UniTime Scheduling Assistant class list, CRNs, meeting times, grade modes, and approval status |
+| `my_unitime_preferences` | Strictly read-only UniTime scheduling preferences (modality, schedule gaps) and per-course section/professor checkboxes |
+| `plan_schedule` | Conflict-free schedule builder combining live Banner 9 seats, BoilerGrades instructor GPAs, and time/professor preferences |
+| `preview_course_requests` | Dry-run preview of UniTime CRF updates (courses, Free Time blocks, global & section/professor preferences) issuing a single-use `confirm_token` |
+| `apply_course_requests` | Guarded write: submits a `preview_course_requests` plan (requires `PURDUE_MCP_ALLOW_WRITES=true` + anti-drift/zero-drop checks) |
+| `preview_schedule_change` | Dry-run preview for Scheduling Assistant `add_course` or atomic `swap_section` with live seat/conflict/restriction checks (no standalone drop) |
+| `apply_schedule_change` | Guarded write: executes a `preview_schedule_change` plan (requires `PURDUE_MCP_ALLOW_WRITES=true`, anti-drift, zero-drop rollback) |
 | `course_syllabus` | Strictly read-only Simple Syllabus lookup by course (instructor, description, grading policy, textbooks, schedule, URL) |
 
 ### Academics & Grades — Purdue.io & BoilerGrades

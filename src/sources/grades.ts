@@ -323,6 +323,38 @@ export function formatBoilerGradesReport(opts: {
   return lines.join("\n");
 }
 
+/**
+ * Fetch instructor-keyed historical grade aggregates for one course from BoilerGrades.
+ * Returns an empty map on parse/upstream failure so callers can degrade gracefully.
+ */
+export async function fetchBoilerGradesByCourse(
+  course: string,
+): Promise<Map<string, GradeAggregate>> {
+  const out = new Map<string, GradeAggregate>();
+  const normalized = normalizeCourseQuery(course);
+  if (!normalized) return out;
+  try {
+    const rows = await getJSON<BoilerGradesRow[]>(
+      `${BASE}/grades${qs({ course: normalized })}`,
+      { ttlMs: 10 * 60_000 },
+    );
+    const grouped = new Map<string, BoilerGradesRow[]>();
+    for (const row of rows) {
+      const instr = row.instructor?.trim();
+      if (!instr) continue;
+      const list = grouped.get(instr) ?? [];
+      list.push(row);
+      grouped.set(instr, list);
+    }
+    for (const [instr, groupRows] of grouped.entries()) {
+      out.set(instr, computeGradeStats(groupRows));
+    }
+  } catch {
+    // Non-fatal: schedule planning still works without BoilerGrades enrichment.
+  }
+  return out;
+}
+
 export function registerGrades(server: McpServer) {
   server.registerTool(
     "course_grades",

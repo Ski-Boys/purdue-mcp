@@ -1,6 +1,6 @@
 {
   "name": "purdue-mcp",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "MCP server for Purdue University data: dining, live gym & library occupancy, courses, Banner 9, syllabi, grades, CityBus real-time transit, campus operations, events, libraries, athletics, news, weather.",
   "license": "MIT",
   "type": "module",
