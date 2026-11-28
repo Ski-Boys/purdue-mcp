@@ -357,6 +357,7 @@ test("getEntraStatus omits all secrets and helpers handle cookies, domains, and 
 
     assert.equal(isAuthChallengeResponse(401, null), true);
     assert.equal(isAuthChallengeResponse(302, "https://login.microsoftonline.com/common/oauth2"), true);
+    assert.equal(isAuthChallengeResponse(302, "https://login.microsoft.com/tenant/bridge/fido"), true);
     assert.equal(isAuthChallengeResponse(302, "https://experience.elluciancloud.com/login"), true);
     assert.equal(isAuthChallengeResponse(302, "https://wl.mypurdue.purdue.edu/StudentRegistrationSsb/ssb/term"), false);
     assert.equal(isAuthChallengeResponse(200, null), false);

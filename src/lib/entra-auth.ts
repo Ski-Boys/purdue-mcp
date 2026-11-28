@@ -73,7 +73,7 @@ const PLACEHOLDER_PASSWORD_RE =
   /^(?:your[-_]?password|placeholder|changeme|replace[-_]?me|none|null|undefined)$/i;
 
 const AUTH_REDIRECT_RE =
-  /login\.microsoftonline\.com|experience\.elluciancloud\.com|\/auth(?:\/|$|\?)|\/login(?:\/|$|\?)/i;
+  /login\.microsoftonline\.com|login\.microsoft\.com|experience\.elluciancloud\.com|\/auth(?:\/|$|\?)|\/login(?:\/|$|\?)/i;
 
 const SESSION_MAX_AGE_MS = 12 * 60 * 60 * 1000;
 const FIELD_TIMEOUT_MS = 30_000;
@@ -251,6 +251,11 @@ function pageHostname(url: string): string {
   } catch {
     return "";
   }
+}
+
+function isEntraHost(url: string): boolean {
+  const host = pageHostname(url);
+  return host === "login.microsoftonline.com" || host === "login.microsoft.com";
 }
 
 /**
@@ -606,12 +611,12 @@ async function tryFinishServiceSession(
   storeOpts?: EntraStoreOptions,
 ): Promise<EntraSession | null> {
   const currentUrl = page.url();
-  if (!config.readyUrlMatch.test(currentUrl) || pageHostname(currentUrl) === "login.microsoftonline.com") {
+  if (!config.readyUrlMatch.test(currentUrl) || isEntraHost(currentUrl)) {
     return null;
   }
   await page.waitForNetworkIdle({ idleTime: 600, timeout: 4_000 }).catch(() => {});
   const settledUrl = page.url();
-  if (!config.readyUrlMatch.test(settledUrl) || pageHostname(settledUrl) === "login.microsoftonline.com") {
+  if (!config.readyUrlMatch.test(settledUrl) || isEntraHost(settledUrl)) {
     return null;
   }
   const allCookies = await collectAllBrowserCookies(page, config);
@@ -672,7 +677,7 @@ async function handleAccountPickerIfPresent(page: Page, expectedEmail?: string):
 }
 
 async function assertExpectedMicrosoftAccount(page: Page, expectedEmail?: string): Promise<void> {
-  if (pageHostname(page.url()) !== "login.microsoftonline.com" || !expectedEmail) {
+  if (!isEntraHost(page.url()) || !expectedEmail) {
     throw new EntraAuthRequiredError(
       "AUTH_FAILED",
       "Automatic code entry requires Microsoft's own sign-in page and a configured account.",
@@ -695,7 +700,7 @@ async function rememberMfaDevice(
   recorded: { done: boolean },
 ): Promise<void> {
   if (recorded.done || !rememberMfa) return;
-  if (pageHostname(page.url()) !== "login.microsoftonline.com") return;
+  if (!isEntraHost(page.url())) return;
 
   try {
     const ticked = await page.evaluate(
@@ -755,7 +760,7 @@ async function clickProvenKmsi(
   rememberMfa: boolean,
   say: (msg: string) => void,
 ): Promise<boolean> {
-  if (pageHostname(page.url()) !== "login.microsoftonline.com") return false;
+  if (!isEntraHost(page.url())) return false;
   const proven =
     (await anyVisible(page, ["#KmsiCheckboxField"])) ||
     Boolean(await readVisibleTextMatching(page, /^stay signed in\?$/i));
@@ -798,7 +803,7 @@ async function clickTrustPrompt(
   expectedEmail: string | undefined,
   say: (msg: string) => void,
 ): Promise<boolean> {
-  if (pageHostname(page.url()) !== "login.microsoftonline.com") return false;
+  if (!isEntraHost(page.url())) return false;
   const promptText = await readVisibleTextMatching(page, /do you trust/i);
   if (!promptText) return false;
 
@@ -858,7 +863,7 @@ async function enterCredentials(
     const waitDeadline = Date.now() + FIELD_TIMEOUT_MS;
     let clickedUsePassword = false;
     while (Date.now() < waitDeadline) {
-      if (config.readyUrlMatch.test(page.url()) && pageHostname(page.url()) !== "login.microsoftonline.com") {
+      if (config.readyUrlMatch.test(page.url()) && !isEntraHost(page.url())) {
         return;
       }
       if (config.service === "banner" && isEllucianPortalUrl(page.url())) {
@@ -887,7 +892,7 @@ async function enterCredentials(
       if (await anyVisible(page, PASSWORD_SELECTORS)) {
         break;
       }
-      if (await anyVisible(page, [PASSWORDLESS_NUMBER_SELECTOR, "#idDiv_RemoteNGC_PollingDescription"])) {
+      if (!clickedUsePassword && (await anyVisible(page, [PASSWORDLESS_NUMBER_SELECTOR, "#idDiv_RemoteNGC_PollingDescription"]))) {
         return;
       }
       if (await hasPostCredentialChallenge(page)) {
@@ -960,6 +965,16 @@ async function performInteractiveOrHeadlessLogin(
   let page: Page | undefined;
   try {
     page = await session.browser.newPage();
+    if (envCfg.headless && envCfg.password) {
+      await page.evaluateOnNewDocument(() => {
+        try {
+          delete (window as unknown as { PublicKeyCredential?: unknown }).PublicKeyCredential;
+        } catch {}
+        try {
+          Object.defineProperty(window, "PublicKeyCredential", { value: undefined, configurable: true });
+        } catch {}
+      });
+    }
     await page.setViewport({ width: 1280, height: 900 });
     say(`entra: opening ${config.service} login`);
     await page.goto(config.loginUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
@@ -988,7 +1003,7 @@ async function performInteractiveOrHeadlessLogin(
       envCfg.password &&
       !postCred &&
       !hasKmsiText &&
-      !(config.readyUrlMatch.test(page.url()) && pageHostname(page.url()) !== "login.microsoftonline.com")
+      !(config.readyUrlMatch.test(page.url()) && !isEntraHost(page.url()))
     ) {
       try {
         await enterCredentials(page, config, envCfg, say);
@@ -1006,6 +1021,7 @@ async function performInteractiveOrHeadlessLogin(
     const methodClicked = new Set<string>();
     const rememberedFlag = { done: false };
     let passwordSwitches = 0;
+    let phase2PasswordSubmitted = false;
     let mfaCodeAttempts = 0;
     let awaitingMfaCodeSettle = false;
     let methodSwitchExhausted = false;
@@ -1077,8 +1093,7 @@ async function performInteractiveOrHeadlessLogin(
         continue;
       }
 
-      // Passwordless phone sign-in / "Choose a way to sign in":
-      // switch to "Use my password" / "Use your password instead" when password is set.
+      // Switch to password on passwordless / "Choose a way to sign in" pages or submit late-arriving password prompt.
       if (envCfg.password && passwordSwitches < 2) {
         const usePwdBtn =
           (await findVisibleHandle(page, [PASSWORDLESS_SWITCH_SELECTOR])) ??
@@ -1091,9 +1106,16 @@ async function performInteractiveOrHeadlessLogin(
           } finally {
             await usePwdBtn.dispose().catch(() => {});
           }
-          if (await fillWhenReady(page, PASSWORD_SELECTORS, envCfg.password, 15_000)) {
-            await clickWhenReady(page, SUBMIT_SELECTORS, 5_000);
-          }
+          await sleep(METHOD_SWITCH_SETTLE_MS);
+          continue;
+        }
+      }
+
+      if (envCfg.password && !phase2PasswordSubmitted && (await anyVisible(page, PASSWORD_SELECTORS))) {
+        say("entra: submitting password");
+        if (await fillWhenReady(page, PASSWORD_SELECTORS, envCfg.password, 15_000)) {
+          await clickWhenReady(page, SUBMIT_SELECTORS, 5_000);
+          phase2PasswordSubmitted = true;
           await sleep(METHOD_SWITCH_SETTLE_MS);
           continue;
         }
@@ -1102,7 +1124,7 @@ async function performInteractiveOrHeadlessLogin(
       const passwordlessVisible = await anyVisible(page, PASSWORDLESS_APPROVAL_SELECTORS);
       const automatic =
         Boolean(envCfg.totpUri) &&
-        pageHostname(currentUrl) === "login.microsoftonline.com" &&
+        isEntraHost(currentUrl) &&
         !passwordlessVisible &&
         !methodSwitchExhausted;
 
