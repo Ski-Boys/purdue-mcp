@@ -313,6 +313,8 @@ export async function openBrowserSession(
 interface SharedBrowserHandle {
   browser: Browser;
   publicContext: BrowserContext;
+  publicPage: Page | null;
+  publicPageOrigin: string | null;
   engine: "cdp" | "cloakbrowser";
 }
 
@@ -369,6 +371,15 @@ export async function closeSharedHttpBrowser(): Promise<void> {
   const cur = sharedHandle;
   sharedHandle = null;
   if (!cur) return;
+  const publicPage = cur.publicPage;
+  cur.publicPage = null;
+  cur.publicPageOrigin = null;
+  if (publicPage) {
+    await Promise.race([
+      publicPage.close().catch(() => {}),
+      new Promise((r) => setTimeout(r, 1_000)),
+    ]);
+  }
   await Promise.race([
     cur.publicContext.close().catch(() => {}),
     new Promise((r) => setTimeout(r, 2_000)),
@@ -396,7 +407,13 @@ async function getSharedHttpBrowser(): Promise<SharedBrowserHandle> {
       const { chromium } = await import("playwright-core");
       const browser = await chromium.connectOverCDP(backend.cdpUrl, { timeout: 30_000 });
       const publicContext = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-      sharedHandle = { browser, publicContext, engine: "cdp" };
+      sharedHandle = {
+        browser,
+        publicContext,
+        publicPage: null,
+        publicPageOrigin: null,
+        engine: "cdp",
+      };
       resetSharedIdleTimer();
       return sharedHandle;
     }
@@ -410,7 +427,13 @@ async function getSharedHttpBrowser(): Promise<SharedBrowserHandle> {
       launchOptions: { timeout: 30_000 },
     });
     const publicContext = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-    sharedHandle = { browser, publicContext, engine: "cloakbrowser" };
+    sharedHandle = {
+      browser,
+      publicContext,
+      publicPage: null,
+      publicPageOrigin: null,
+      engine: "cloakbrowser",
+    };
     resetSharedIdleTimer();
     return sharedHandle;
   })().finally(() => {
@@ -473,6 +496,7 @@ async function runFetchHopOnPage(
   bodyText: string | undefined,
   timeoutMs: number,
   redirectLocations: string[],
+  reusable?: { page: Page; currentOrigin: string | null },
 ): Promise<{
   status: number;
   statusText: string;
@@ -480,10 +504,12 @@ async function runFetchHopOnPage(
   setCookies: string[];
   bodyBase64: string;
   finalUrl: string;
+  origin: string;
   crossOriginRedirect?: string;
 }> {
-  const page = await createBoundedFetchPage(context);
+  const page = reusable ? reusable.page : await createBoundedFetchPage(context);
   const shellUrl = buildFetchShellUrl(targetUrl);
+  const targetOrigin = new URL(targetUrl).origin;
   const setCookies: string[] = [];
 
   const onResponse = async (resp: import("playwright-core").Response) => {
@@ -505,15 +531,20 @@ async function runFetchHopOnPage(
   page.on("response", onResponse);
 
   try {
-    await page.route(shellUrl, async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: "text/html; charset=utf-8",
-        body: "<!doctype html><meta charset=utf-8>",
+    if (!reusable || reusable.currentOrigin !== targetOrigin) {
+      await page.route(shellUrl, async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: "text/html; charset=utf-8",
+          body: "<!doctype html><meta charset=utf-8>",
+        });
       });
-    });
-    await page.goto(shellUrl, { waitUntil: "commit", timeout: Math.min(timeoutMs, 15_000) });
-    await page.unroute(shellUrl).catch(() => {});
+      try {
+        await page.goto(shellUrl, { waitUntil: "commit", timeout: Math.min(timeoutMs, 15_000) });
+      } finally {
+        await page.unroute(shellUrl).catch(() => {});
+      }
+    }
 
     const evalPromise = page.evaluate(
       async ({
@@ -588,6 +619,7 @@ async function runFetchHopOnPage(
           setCookies,
           bodyBase64: "",
           finalUrl: redirectLocations[redirectLocations.length - 1],
+          origin: targetOrigin,
           crossOriginRedirect: redirectLocations[redirectLocations.length - 1],
         };
       }
@@ -601,10 +633,13 @@ async function runFetchHopOnPage(
       setCookies,
       bodyBase64: res.bodyBase64,
       finalUrl: res.finalUrl,
+      origin: targetOrigin,
     };
   } finally {
     page.off("response", onResponse);
-    await page.close().catch(() => {});
+    if (!reusable) {
+      await page.close().catch(() => {});
+    }
   }
 }
 
@@ -649,15 +684,44 @@ async function browserFetchOnce(
     let currentBody = bodyText;
 
     for (let hop = 0; hop < 4; hop++) {
-      const hopRes = await runFetchHopOnPage(
-        context,
-        currentUrl,
-        currentMethod,
-        safeHeaders,
-        currentBody,
-        timeoutMs,
-        redirectLocations,
-      );
+      let hopRes;
+      if (!isolated) {
+        if (!shared.publicPage || shared.publicPage.isClosed()) {
+          shared.publicPage = await createBoundedFetchPage(context);
+          shared.publicPageOrigin = null;
+        }
+        const activePage = shared.publicPage;
+        try {
+          hopRes = await runFetchHopOnPage(
+            context,
+            currentUrl,
+            currentMethod,
+            safeHeaders,
+            currentBody,
+            timeoutMs,
+            redirectLocations,
+            { page: activePage, currentOrigin: shared.publicPageOrigin },
+          );
+          shared.publicPageOrigin = hopRes.origin;
+        } catch (err) {
+          if (shared.publicPage === activePage) {
+            shared.publicPage = null;
+            shared.publicPageOrigin = null;
+          }
+          await activePage.close().catch(() => {});
+          throw err;
+        }
+      } else {
+        hopRes = await runFetchHopOnPage(
+          context,
+          currentUrl,
+          currentMethod,
+          safeHeaders,
+          currentBody,
+          timeoutMs,
+          redirectLocations,
+        );
+      }
 
       if (hopRes.crossOriginRedirect && init.redirect !== "manual") {
         // Cross-origin redirect blocked by CORS inside window.fetch — switch shell origin and retry once.
