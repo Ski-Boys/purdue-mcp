@@ -7,14 +7,40 @@ import type { Browser, BrowserContext, Cookie, ElementHandle, Page } from "playw
 export type { BrowserContext, Cookie, ElementHandle, Page };
 
 /**
- * Browser session resolution and launch, powered natively by CloakBrowser (Playwright):
+ * Browser session & outbound HTTP transport powered natively by CloakBrowser (Playwright):
  *   1. Remote/local CDP endpoint (`PURDUE_MCP_CDP_URL`)
  *   2. CloakBrowser stealth Chromium (`CLOAKBROWSER_LICENSE_KEY`, saved `~/.cloakbrowser/license.key`,
  *      `CLOAKBROWSER_BINARY_PATH`, or cached binary)
  */
 
 const PLACEHOLDER_RE =
-  /^(?:your[-_]?key|your[-_]?license[-_]?key|placeholder|changeme|replace[-_]?me|none|null|undefined)$/i;
+  /^(?:your[-_]?key|your[-_]?license[-_]?key|placeholder|changeme|replace[-_]?me|unset|none|null|undefined)$/i;
+
+const FETCH_SHELL_PATH = "/__purdue_mcp_fetch_shell__";
+const SHARED_IDLE_MS = 5 * 60 * 1000;
+const MAX_CONCURRENT_FETCH_PAGES = 6;
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
+const FORBIDDEN_FETCH_HEADERS = new Set([
+  "user-agent",
+  "cookie",
+  "cookie2",
+  "origin",
+  "referer",
+  "host",
+  "connection",
+  "keep-alive",
+  "content-length",
+  "transfer-encoding",
+  "te",
+  "trailer",
+  "upgrade",
+  "accept-encoding",
+  "dnt",
+  "expect",
+  "date",
+  "via",
+]);
 
 /** Strip whitespace and reject empty or placeholder values from env vars. */
 export function cleanEnvValue(raw: string | undefined): string | undefined {
@@ -34,6 +60,80 @@ export function redactCdpUrl(raw: string): string {
   } catch {
     return raw.replace(/([?&](?:token|key|secret|auth)=)[^&\s]+/gi, "$1redacted");
   }
+}
+
+/** Return true if Chromium forbids scripts from overriding this request header in window.fetch(). */
+export function isForbiddenBrowserFetchHeader(name: string): boolean {
+  const low = name.trim().toLowerCase();
+  return FORBIDDEN_FETCH_HEADERS.has(low) || low.startsWith("sec-") || low.startsWith("proxy-");
+}
+
+/** Remove Chromium-controlled forbidden headers while preserving caller headers such as Accept / Content-Type / tokens. */
+export function sanitizeBrowserFetchHeaders(initHeaders?: HeadersInit): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!initHeaders) return out;
+  const h = new Headers(initHeaders);
+  h.forEach((val, key) => {
+    if (!isForbiddenBrowserFetchHeader(key)) {
+      out[key] = val;
+    }
+  });
+  return out;
+}
+
+/** Parse an explicit `Cookie: a=1; b=2` header into Playwright `addCookies()` descriptors scoped to `targetUrl`. */
+export function parseCookieHeader(
+  cookieHeader: string,
+  targetUrl: string,
+): Array<{ name: string; value: string; url: string }> {
+  const out: Array<{ name: string; value: string; url: string }> = [];
+  if (!cookieHeader.trim()) return out;
+  for (const part of cookieHeader.split(";")) {
+    const trimmed = part.trim();
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    out.push({
+      name: trimmed.slice(0, eq).trim(),
+      value: trimmed.slice(eq + 1).trim(),
+      url: targetUrl,
+    });
+  }
+  return out;
+}
+
+/** Build a synthetic same-origin document URL intercepted via page.route for zero-network window.fetch() execution. */
+export function buildFetchShellUrl(targetUrl: string): string {
+  const parsed = new URL(targetUrl);
+  return `${parsed.origin}${FETCH_SHELL_PATH}`;
+}
+
+/** Construct a standard Web `Response` from captured Chromium response metadata and base64 payload. */
+export function buildWebResponseFromBrowserResult(raw: {
+  status: number;
+  statusText?: string;
+  headers: Array<[string, string]>;
+  setCookies?: string[];
+  bodyBase64: string;
+}): Response {
+  const headers = new Headers();
+  for (const [k, v] of raw.headers) {
+    if (!k) continue;
+    const low = k.toLowerCase();
+    // Node's undici/Response already decompressed body via Chromium; drop content-encoding/length.
+    if (low === "content-encoding" || low === "content-length" || low === "transfer-encoding") {
+      continue;
+    }
+    headers.append(k, v);
+  }
+  for (const sc of raw.setCookies ?? []) {
+    if (sc) headers.append("set-cookie", sc);
+  }
+
+  if (NULL_BODY_STATUSES.has(raw.status)) {
+    return new Response(null, { status: raw.status, statusText: raw.statusText ?? "", headers });
+  }
+  const bytes = raw.bodyBase64 ? Buffer.from(raw.bodyBase64, "base64") : Buffer.alloc(0);
+  return new Response(bytes, { status: raw.status, statusText: raw.statusText ?? "", headers });
 }
 
 export class NoBrowserError extends Error {
@@ -108,6 +208,20 @@ const isRootUid = (): boolean => {
   }
 };
 
+function commonBrowserArgs(): string[] {
+  return [
+    "--disable-gpu",
+    "--disable-dev-shm-usage",
+    ...(isRootUid() ? ["--no-sandbox", "--disable-setuid-sandbox"] : []),
+  ];
+}
+
+function sanitizeLicenseEnv(licenseKey?: string): void {
+  if (!licenseKey && process.env.CLOAKBROWSER_LICENSE_KEY !== undefined) {
+    delete process.env.CLOAKBROWSER_LICENSE_KEY;
+  }
+}
+
 /**
  * Open a CloakBrowser stealth Chromium session (or remote CDP session).
  * In CDP mode, `close()` disconnects without closing a shared remote browser.
@@ -147,18 +261,11 @@ export async function openBrowserSession(
     };
   }
 
-  // Prevent a literal placeholder env value from triggering an invalid license check.
-  if (!backend.licenseKey && process.env.CLOAKBROWSER_LICENSE_KEY !== undefined) {
-    delete process.env.CLOAKBROWSER_LICENSE_KEY;
-  }
+  sanitizeLicenseEnv(backend.licenseKey);
 
   say(`browser: cloakbrowser (${backend.binaryPath ?? (backend.cached ? "cached" : "managed")})`);
   const { launchContext, launchPersistentContext } = await import("cloakbrowser");
-  const commonArgs = [
-    "--disable-gpu",
-    "--disable-dev-shm-usage",
-    ...(isRootUid() ? ["--no-sandbox", "--disable-setuid-sandbox"] : []),
-  ];
+  const args = commonBrowserArgs();
   const launchOptions = { timeout: opts.timeoutMs ?? 30_000 };
   const viewport = { width: 1280, height: 900 };
   let context: BrowserContext;
@@ -169,7 +276,7 @@ export async function openBrowserSession(
       headless: opts.headless ?? true,
       viewport,
       ...(backend.licenseKey ? { licenseKey: backend.licenseKey } : {}),
-      args: commonArgs,
+      args,
       launchOptions,
     });
   } else {
@@ -177,7 +284,7 @@ export async function openBrowserSession(
       headless: opts.headless ?? true,
       viewport,
       ...(backend.licenseKey ? { licenseKey: backend.licenseKey } : {}),
-      args: commonArgs,
+      args,
       launchOptions,
     });
   }
@@ -194,6 +301,396 @@ export async function openBrowserSession(
       ]);
     },
   };
+}
+
+// ---------------------------------------------------------------------------
+// Shared CloakBrowser HTTP transport (browserFetch / browserFetchWithMeta)
+// ---------------------------------------------------------------------------
+
+interface SharedBrowserHandle {
+  browser: Browser;
+  publicContext: BrowserContext;
+  engine: "cdp" | "cloakbrowser";
+}
+
+let sharedHandle: SharedBrowserHandle | null = null;
+let sharedLaunching: Promise<SharedBrowserHandle> | null = null;
+let sharedIdleTimer: ReturnType<typeof setTimeout> | null = null;
+let signalHooksInstalled = false;
+
+let activeFetchPages = 0;
+const fetchWaiters: Array<() => void> = [];
+
+async function withFetchSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeFetchPages >= MAX_CONCURRENT_FETCH_PAGES) {
+    await new Promise<void>((resolve) => fetchWaiters.push(resolve));
+  }
+  activeFetchPages += 1;
+  try {
+    return await fn();
+  } finally {
+    activeFetchPages -= 1;
+    const next = fetchWaiters.shift();
+    if (next) next();
+  }
+}
+
+function resetSharedIdleTimer(): void {
+  if (sharedIdleTimer) {
+    clearTimeout(sharedIdleTimer);
+    sharedIdleTimer = null;
+  }
+  if (!sharedHandle) return;
+  sharedIdleTimer = setTimeout(() => {
+    void closeSharedHttpBrowser();
+  }, SHARED_IDLE_MS);
+  sharedIdleTimer.unref?.();
+}
+
+function installShutdownHooks(): void {
+  if (signalHooksInstalled) return;
+  signalHooksInstalled = true;
+  const cleanup = () => {
+    void closeSharedHttpBrowser();
+  };
+  process.once("SIGINT", cleanup);
+  process.once("SIGTERM", cleanup);
+}
+
+/** Close the shared CloakBrowser HTTP instance if running (used on idle timeout or shutdown). */
+export async function closeSharedHttpBrowser(): Promise<void> {
+  if (sharedIdleTimer) {
+    clearTimeout(sharedIdleTimer);
+    sharedIdleTimer = null;
+  }
+  const cur = sharedHandle;
+  sharedHandle = null;
+  if (!cur) return;
+  await Promise.race([
+    cur.browser.close().catch(() => {}),
+    new Promise((r) => setTimeout(r, 4_000)),
+  ]);
+}
+
+async function getSharedHttpBrowser(): Promise<SharedBrowserHandle> {
+  if (sharedHandle && sharedHandle.browser.isConnected()) {
+    resetSharedIdleTimer();
+    return sharedHandle;
+  }
+  sharedHandle = null;
+  if (sharedLaunching) return sharedLaunching;
+
+  sharedLaunching = (async (): Promise<SharedBrowserHandle> => {
+    const backend = resolveBrowserBackend();
+    if (backend.mode === "none") throw new NoBrowserError();
+
+    installShutdownHooks();
+    if (backend.mode === "cdp") {
+      const { chromium } = await import("playwright-core");
+      const browser = await chromium.connectOverCDP(backend.cdpUrl, { timeout: 30_000 });
+      const publicContext =
+        browser.contexts()[0] ??
+        (await browser.newContext({ viewport: { width: 1280, height: 900 } }));
+      sharedHandle = { browser, publicContext, engine: "cdp" };
+      resetSharedIdleTimer();
+      return sharedHandle;
+    }
+
+    sanitizeLicenseEnv(backend.licenseKey);
+    const { launch } = await import("cloakbrowser");
+    const browser = await launch({
+      headless: true,
+      ...(backend.licenseKey ? { licenseKey: backend.licenseKey } : {}),
+      args: commonBrowserArgs(),
+      launchOptions: { timeout: 30_000 },
+    });
+    const publicContext = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    sharedHandle = { browser, publicContext, engine: "cloakbrowser" };
+    resetSharedIdleTimer();
+    return sharedHandle;
+  })().finally(() => {
+    sharedLaunching = null;
+  });
+
+  return sharedLaunching;
+}
+
+export interface BrowserFetchInit extends RequestInit {
+  timeoutMs?: number;
+  isolatedContext?: boolean;
+  cookies?: ReadonlyArray<{ name: string; value: string; domain: string; path?: string; expires?: number }>;
+}
+
+export interface BrowserFetchResult {
+  response: Response;
+  finalUrl: string;
+  redirectLocations: string[];
+}
+
+function serializeRequestBody(body: BodyInit | null | undefined): string | undefined {
+  if (body === undefined || body === null) return undefined;
+  if (typeof body === "string") return body;
+  if (body instanceof URLSearchParams) return body.toString();
+  if (typeof Buffer !== "undefined" && Buffer.isBuffer(body)) return body.toString("utf8");
+  if (body instanceof Uint8Array) return Buffer.from(body).toString("utf8");
+  if (body instanceof ArrayBuffer) return Buffer.from(body).toString("utf8");
+  return String(body);
+}
+
+async function runFetchHopOnPage(
+  context: BrowserContext,
+  targetUrl: string,
+  method: string,
+  safeHeaders: Record<string, string>,
+  bodyText: string | undefined,
+  timeoutMs: number,
+  redirectLocations: string[],
+): Promise<{
+  status: number;
+  statusText: string;
+  headers: Array<[string, string]>;
+  setCookies: string[];
+  bodyBase64: string;
+  finalUrl: string;
+  crossOriginRedirect?: string;
+}> {
+  const page = await context.newPage();
+  const shellUrl = buildFetchShellUrl(targetUrl);
+  const setCookies: string[] = [];
+
+  const onResponse = async (resp: import("playwright-core").Response) => {
+    try {
+      const status = resp.status();
+      const hdrs = await resp.headersArray().catch(() => []);
+      for (const h of hdrs) {
+        const low = h.name.toLowerCase();
+        if (low === "set-cookie") {
+          setCookies.push(h.value);
+        } else if (status >= 300 && status < 400 && low === "location") {
+          redirectLocations.push(new URL(h.value, resp.url()).toString());
+        }
+      }
+    } catch {
+      // Ignore closed-page listener cleanup races.
+    }
+  };
+  page.on("response", onResponse);
+
+  try {
+    await page.route(shellUrl, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: "<!doctype html><meta charset=utf-8>",
+      });
+    });
+    await page.goto(shellUrl, { waitUntil: "commit", timeout: Math.min(timeoutMs, 15_000) });
+    await page.unroute(shellUrl).catch(() => {});
+
+    const evalPromise = page.evaluate(
+      async ({
+        reqUrl,
+        reqMethod,
+        reqHeaders,
+        reqBody,
+        reqTimeoutMs,
+      }: {
+        reqUrl: string;
+        reqMethod: string;
+        reqHeaders: Record<string, string>;
+        reqBody: string | undefined;
+        reqTimeoutMs: number;
+      }) => {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), reqTimeoutMs);
+        try {
+          const r = await fetch(reqUrl, {
+            method: reqMethod,
+            headers: reqHeaders,
+            ...(reqBody !== undefined ? { body: reqBody } : {}),
+            credentials: "include",
+            redirect: "follow",
+            signal: ctrl.signal,
+          });
+          const buf = await r.arrayBuffer();
+          const bytes = new Uint8Array(buf);
+          let binary = "";
+          const chunk = 0x8000;
+          for (let i = 0; i < bytes.length; i += chunk) {
+            binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+          }
+          const hdrs: Array<[string, string]> = [];
+          r.headers.forEach((v, k) => hdrs.push([k, v]));
+          return {
+            okEval: true as const,
+            status: r.status,
+            statusText: r.statusText,
+            headers: hdrs,
+            bodyBase64: btoa(binary),
+            finalUrl: r.url || reqUrl,
+          };
+        } catch (err) {
+          return {
+            okEval: false as const,
+            errorName: err instanceof Error ? err.name : "Error",
+            errorMessage: err instanceof Error ? err.message : String(err),
+          };
+        } finally {
+          clearTimeout(timer);
+        }
+      },
+      {
+        reqUrl: targetUrl,
+        reqMethod: method,
+        reqHeaders: safeHeaders,
+        reqBody: bodyText,
+        reqTimeoutMs: timeoutMs,
+      },
+    );
+
+    const res = await evalPromise;
+    await new Promise((r) => setTimeout(r, 15));
+
+    if (!res.okEval) {
+      if (redirectLocations.length > 0) {
+        return {
+          status: 302,
+          statusText: "Found",
+          headers: [["location", redirectLocations[redirectLocations.length - 1]]],
+          setCookies,
+          bodyBase64: "",
+          finalUrl: redirectLocations[redirectLocations.length - 1],
+          crossOriginRedirect: redirectLocations[redirectLocations.length - 1],
+        };
+      }
+      throw new Error(`${res.errorName}: ${res.errorMessage}`);
+    }
+
+    return {
+      status: res.status,
+      statusText: res.statusText,
+      headers: res.headers,
+      setCookies,
+      bodyBase64: res.bodyBase64,
+      finalUrl: res.finalUrl,
+    };
+  } finally {
+    page.off("response", onResponse);
+    await page.close().catch(() => {});
+  }
+}
+
+async function browserFetchOnce(
+  url: string,
+  init: BrowserFetchInit,
+): Promise<BrowserFetchResult> {
+  const timeoutMs = init.timeoutMs ?? 25_000;
+  const method = (init.method ?? "GET").toUpperCase();
+  const safeHeaders = sanitizeBrowserFetchHeaders(init.headers);
+  const bodyText = serializeRequestBody(init.body);
+  const rawCookieHdr = new Headers(init.headers).get("cookie") ?? "";
+
+  const shared = await getSharedHttpBrowser();
+  const isolated = Boolean(init.isolatedContext);
+  const context = isolated
+    ? await shared.browser.newContext({ viewport: { width: 1280, height: 900 } })
+    : shared.publicContext;
+
+  try {
+    if (init.cookies?.length) {
+      await context.addCookies(
+        init.cookies.map((c) => ({
+          name: c.name,
+          value: c.value,
+          domain: c.domain,
+          path: c.path || "/",
+          secure: true,
+          ...(typeof c.expires === "number" && c.expires > 0 ? { expires: c.expires } : {}),
+        })),
+      );
+    } else if (rawCookieHdr) {
+      const parsedCookies = parseCookieHeader(rawCookieHdr, url);
+      if (parsedCookies.length) {
+        await context.addCookies(parsedCookies);
+      }
+    }
+
+    const redirectLocations: string[] = [];
+    let currentUrl = url;
+    let currentMethod = method;
+    let currentBody = bodyText;
+
+    for (let hop = 0; hop < 4; hop++) {
+      const hopRes = await runFetchHopOnPage(
+        context,
+        currentUrl,
+        currentMethod,
+        safeHeaders,
+        currentBody,
+        timeoutMs,
+        redirectLocations,
+      );
+
+      if (hopRes.crossOriginRedirect && init.redirect !== "manual") {
+        // Cross-origin redirect blocked by CORS inside window.fetch — switch shell origin and retry once.
+        currentUrl = hopRes.crossOriginRedirect;
+        if (currentMethod === "POST") {
+          currentMethod = "GET";
+          currentBody = undefined;
+        }
+        continue;
+      }
+
+      const response = buildWebResponseFromBrowserResult({
+        status: hopRes.status,
+        statusText: hopRes.statusText,
+        headers: hopRes.headers,
+        setCookies: hopRes.setCookies,
+        bodyBase64: hopRes.bodyBase64,
+      });
+      resetSharedIdleTimer();
+      return {
+        response,
+        finalUrl: hopRes.finalUrl,
+        redirectLocations,
+      };
+    }
+
+    throw new Error(`Too many cross-origin redirects for ${url}`);
+  } finally {
+    if (isolated) {
+      await context.close().catch(() => {});
+    }
+  }
+}
+
+/**
+ * Execute an outbound HTTP request inside a real CloakBrowser Chromium page,
+ * returning both a standard Web `Response` and redirect metadata.
+ */
+export async function browserFetchWithMeta(
+  url: string,
+  init: BrowserFetchInit = {},
+): Promise<BrowserFetchResult> {
+  return withFetchSlot(async () => {
+    try {
+      return await browserFetchOnce(url, init);
+    } catch (err) {
+      if (err instanceof NoBrowserError) throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/Target page, context or browser has been closed|browser has crashed|disconnected/i.test(msg)) {
+        await closeSharedHttpBrowser();
+        return browserFetchOnce(url, init);
+      }
+      throw err;
+    }
+  });
+}
+
+/** Execute an outbound HTTP request using CloakBrowser's stealth Chromium network stack. */
+export async function browserFetch(url: string, init: BrowserFetchInit = {}): Promise<Response> {
+  const { response } = await browserFetchWithMeta(url, init);
+  return response;
 }
 
 /**

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { browserFetch } from "../lib/browser.js";
 import { campusToday } from "../lib/time.js";
 import { text, type ToolResult } from "../lib/result.js";
 
@@ -55,9 +56,9 @@ async function pdfLines(campus: Campus, kind: "evening" | "final"): Promise<stri
   let lastErr: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      res = await fetch(url, {
+      res = await browserFetch(url, {
         headers: { "User-Agent": "purdue-mcp (+https://github.com/sharziki/purdue-mcp)" },
-        signal: AbortSignal.timeout(30_000),
+        timeoutMs: 30_000,
       });
       if (res.ok || res.status < 500) break;
       lastErr = new Error(`registrar returned ${res.status} for ${url}`);

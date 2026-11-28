@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { browserFetch } from "../lib/browser.js";
 import { stripHtml } from "../lib/http.js";
 import { prettyStamp } from "../lib/time.js";
 import { text, type ToolResult } from "../lib/result.js";
@@ -28,9 +29,9 @@ export class FeedBlockedError extends Error {
 async function feed(url: string, ttlMs = 5 * 60_000): Promise<string> {
   const hit = cache.get(url);
   if (hit && Date.now() - hit.at < ttlMs) return hit.body;
-  const res = await fetch(url, {
+  const res = await browserFetch(url, {
     headers: { "User-Agent": UA, Accept: "application/rss+xml, application/atom+xml, */*" },
-    signal: AbortSignal.timeout(20_000),
+    timeoutMs: 20_000,
   });
   if (!res.ok) {
     if (res.status === 429 || res.status === 404 || res.status === 403) {

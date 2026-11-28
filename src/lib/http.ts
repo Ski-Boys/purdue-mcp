@@ -1,3 +1,5 @@
+import { browserFetch } from "./browser.js";
+
 const UA =
   "purdue-mcp/0.1 (+https://github.com/sharziki/purdue-mcp) open-source MCP server";
 
@@ -15,8 +17,7 @@ export class UpstreamError extends Error {
 }
 
 /**
- * GET JSON with a short TTL cache. Every upstream here is public and
- * unauthenticated; the cache exists to be a polite client, not for correctness.
+ * GET JSON with a short TTL cache through CloakBrowser's shared Chromium stack.
  */
 export async function getJSON<T = any>(
   url: string,
@@ -26,26 +27,20 @@ export async function getJSON<T = any>(
   const hit = cache.get(url);
   if (hit && Date.now() - hit.at < ttl) return hit.value as T;
 
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs ?? 20_000);
+  const res = await browserFetch(url, {
+    timeoutMs: opts.timeoutMs ?? 20_000,
+    headers: { Accept: "application/json", "User-Agent": UA, ...opts.headers },
+  });
+  const text = await res.text();
+  if (!res.ok) throw new UpstreamError(url, res.status, text);
+  let value: T;
   try {
-    const res = await fetch(url, {
-      signal: ctrl.signal,
-      headers: { Accept: "application/json", "User-Agent": UA, ...opts.headers },
-    });
-    const text = await res.text();
-    if (!res.ok) throw new UpstreamError(url, res.status, text);
-    let value: T;
-    try {
-      value = JSON.parse(text) as T;
-    } catch {
-      throw new UpstreamError(url, res.status, `non-JSON response: ${text.slice(0, 200)}`);
-    }
-    cache.set(url, { at: Date.now(), value });
-    return value;
-  } finally {
-    clearTimeout(timer);
+    value = JSON.parse(text) as T;
+  } catch {
+    throw new UpstreamError(url, res.status, `non-JSON response: ${text.slice(0, 200)}`);
   }
+  cache.set(url, { at: Date.now(), value });
+  return value;
 }
 
 export function qs(params: Record<string, string | number | undefined | null>): string {

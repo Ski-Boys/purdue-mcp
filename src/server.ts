@@ -81,7 +81,7 @@ export const INSTRUCTIONS = [
 /** One fully-registered server. Callers own the transport. */
 export function createServer(): McpServer {
   const server = new McpServer(
-    { name: "purdue-mcp", version: "0.11.0" },
+    { name: "purdue-mcp", version: "0.12.0" },
     { instructions: INSTRUCTIONS },
   );
 

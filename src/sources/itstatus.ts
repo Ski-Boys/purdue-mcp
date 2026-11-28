@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { browserFetch } from "../lib/browser.js";
 import { stripHtml, UpstreamError } from "../lib/http.js";
 import { campusNowLabel, prettyStamp } from "../lib/time.js";
 import { text, type ToolResult } from "../lib/result.js";
@@ -79,7 +80,7 @@ async function fetchOnePurdueStatus(): Promise<{
   } | null> | null;
 }> {
   return cachedFetch("onepurdue:graphql", 60_000, async () => {
-    const res = await fetch(GQL_URL, {
+    const res = await browserFetch(GQL_URL, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -87,7 +88,7 @@ async function fetchOnePurdueStatus(): Promise<{
         "User-Agent": UA,
       },
       body: JSON.stringify({ query: GQL_QUERY }),
-      signal: AbortSignal.timeout(20_000),
+      timeoutMs: 20_000,
     });
     const body = await res.text();
     if (!res.ok) throw new UpstreamError(GQL_URL, res.status, body);
@@ -111,12 +112,12 @@ async function fetchOnePurdueStatus(): Promise<{
 
 async function fetchRssText(url: string): Promise<string> {
   return cachedFetch(`rss:${url}`, 5 * 60_000, async () => {
-    const res = await fetch(url, {
+    const res = await browserFetch(url, {
       headers: {
         Accept: "application/rss+xml, application/xml, text/xml, */*",
         "User-Agent": UA,
       },
-      signal: AbortSignal.timeout(20_000),
+      timeoutMs: 20_000,
     });
     const body = await res.text();
     if (!res.ok) throw new UpstreamError(url, res.status, body);

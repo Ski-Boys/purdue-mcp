@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { browserFetch } from "../lib/browser.js";
 import { text, type ToolResult } from "../lib/result.js";
 
 const RMP_GRAPHQL_URL = "https://www.ratemyprofessors.com/graphql";
@@ -253,11 +254,11 @@ async function rmpGraphql<T>(
   query: string,
   variables: Record<string, unknown>,
 ): Promise<T> {
-  const res = await fetch(RMP_GRAPHQL_URL, {
+  const res = await browserFetch(RMP_GRAPHQL_URL, {
     method: "POST",
     headers: RMP_HEADERS,
     body: JSON.stringify({ query, variables }),
-    signal: AbortSignal.timeout(12_000),
+    timeoutMs: 12_000,
   });
   const body = await res.text();
   if (!res.ok) {
@@ -276,7 +277,7 @@ async function rmpGraphql<T>(
 async function searchViaBoilerClassesFallback(query: string): Promise<RmpTeacherNode[]> {
   try {
     const url = `${BC_RATINGS_BASE}/searchTeacher?name=${encodeURIComponent(query.trim())}&id=${encodeURIComponent(PURDUE_WL_SCHOOL_ID)}`;
-    const res = await fetch(url, { signal: AbortSignal.timeout(8_000) });
+    const res = await browserFetch(url, { timeoutMs: 8_000 });
     if (!res.ok) return [];
     const data = (await res.json()) as {
       prof?: Array<{
@@ -296,9 +297,9 @@ async function searchViaBoilerClassesFallback(query: string): Promise<RmpTeacher
     // Enrich top hit with getTeacher for detailed stats if avgRating missing.
     const top = hits[0];
     if (top && top.avgRating === undefined) {
-      const detailRes = await fetch(
+      const detailRes = await browserFetch(
         `${BC_RATINGS_BASE}/getTeacher?id=${encodeURIComponent(top.id)}`,
-        { signal: AbortSignal.timeout(8_000) },
+        { timeoutMs: 8_000 },
       ).catch(() => null);
       if (detailRes?.ok) {
         const detailJson = (await detailRes.json()) as { RMPrating?: RmpTeacherNode };

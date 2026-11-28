@@ -107,9 +107,9 @@ Sessions are encrypted at rest with AES-256-GCM in `~/.cache/purdue-mcp/entra-se
 
 > **HTTP server note:** If running `purdue-mcp-http` on a non-loopback `HOST` with `PURDUE_ENTRA_*` credentials set, restrict network access (it logs a startup warning because the HTTP transport has no built-in client auth).
 
-### Browser Backend (Huddle & Entra SSO — CloakBrowser)
+### Browser Backend & HTTP Stack (CloakBrowser)
 
-Browser-backed flows (`purdue-mcp-huddle` and `purdue-mcp-auth`) run on [CloakBrowser](https://cloakbrowser.dev) stealth Chromium (`playwright-core`) and resolve in this order:
+Every outbound Purdue / upstream HTTP request across all 24 sources (`browserFetch`) and browser-backed flows (`purdue-mcp-huddle`, `purdue-mcp-auth`, UniTime) run through [CloakBrowser](https://cloakbrowser.dev) stealth Chromium (`playwright-core`) and resolve in this order:
 
 | Variable | Purpose |
 | --- | --- |

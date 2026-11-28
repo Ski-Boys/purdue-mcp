@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import test from "node:test";
-import { redactCdpUrl, resolveBrowserBackend } from "../dist/lib/browser.js";
+import {
+  buildFetchShellUrl,
+  buildWebResponseFromBrowserResult,
+  cleanEnvValue,
+  isForbiddenBrowserFetchHeader,
+  parseCookieHeader,
+  redactCdpUrl,
+  resolveBrowserBackend,
+  sanitizeBrowserFetchHeaders,
+} from "../dist/lib/browser.js";
 
 test("resolveBrowserBackend prefers CDP when PURDUE_MCP_CDP_URL is set", () => {
   const backend = resolveBrowserBackend(
@@ -84,12 +93,14 @@ test("resolveBrowserBackend selects cloakbrowser for valid key, cached binary, b
   );
 });
 
-test("resolveBrowserBackend ignores placeholder license keys and returns none when unconfigured", () => {
-  const withNone = resolveBrowserBackend(
-    { CLOAKBROWSER_LICENSE_KEY: "  placeholder  " },
+test("resolveBrowserBackend ignores placeholder and UNSET keys and returns none when unconfigured", () => {
+  assert.equal(cleanEnvValue("UNSET"), undefined);
+  assert.equal(cleanEnvValue("  placeholder  "), undefined);
+  const withUnset = resolveBrowserBackend(
+    { CLOAKBROWSER_LICENSE_KEY: "UNSET" },
     { isBinaryInstalled: () => false, fileExists: () => false },
   );
-  assert.deepEqual(withNone, { mode: "none" });
+  assert.deepEqual(withUnset, { mode: "none" });
 });
 
 test("redactCdpUrl strips token query strings and userinfo", () => {
@@ -101,4 +112,59 @@ test("redactCdpUrl strips token query strings and userinfo", () => {
     redactCdpUrl("not a url?token=abc123&foo=bar"),
     "not a url?token=redacted&foo=bar",
   );
+});
+
+test("browserFetch header sanitization, cookie parsing, and binary Response reconstruction", async () => {
+  assert.equal(isForbiddenBrowserFetchHeader("User-Agent"), true);
+  assert.equal(isForbiddenBrowserFetchHeader("Sec-CH-UA"), true);
+  assert.equal(isForbiddenBrowserFetchHeader("Accept"), false);
+
+  const safe = sanitizeBrowserFetchHeaders({
+    "User-Agent": "Custom",
+    Cookie: "a=1",
+    Referer: "https://example.com",
+    Accept: "application/json",
+    "X-Custom": "ok",
+  });
+  assert.deepEqual(safe, {
+    accept: "application/json",
+    "x-custom": "ok",
+  });
+
+  const cookies = parseCookieHeader("JSESSIONID=abc=123; route=wl", "https://apps.mypurdue.purdue.edu/ssb");
+  assert.deepEqual(cookies, [
+    { name: "JSESSIONID", value: "abc=123", url: "https://apps.mypurdue.purdue.edu/ssb" },
+    { name: "route", value: "wl", url: "https://apps.mypurdue.purdue.edu/ssb" },
+  ]);
+
+  assert.equal(
+    buildFetchShellUrl("https://www.boilergrades.com/api/grades?course=CS%2038100"),
+    "https://www.boilergrades.com/__purdue_mcp_fetch_shell__",
+  );
+
+  const binarySample = Buffer.from([0x25, 0x50, 0x44, 0x46, 0x00, 0xff]);
+  const res = buildWebResponseFromBrowserResult({
+    status: 200,
+    statusText: "OK",
+    headers: [
+      ["content-type", "application/pdf"],
+      ["content-encoding", "gzip"],
+      ["content-length", "999"],
+    ],
+    setCookies: ["JSESSIONID=xyz; Path=/; HttpOnly"],
+    bodyBase64: binarySample.toString("base64"),
+  });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("content-type"), "application/pdf");
+  assert.equal(res.headers.get("content-encoding"), null);
+  assert.deepEqual(res.headers.getSetCookie(), ["JSESSIONID=xyz; Path=/; HttpOnly"]);
+  assert.deepEqual(Buffer.from(await res.arrayBuffer()), binarySample);
+
+  const empty204 = buildWebResponseFromBrowserResult({
+    status: 204,
+    headers: [],
+    bodyBase64: "",
+  });
+  assert.equal(empty204.status, 204);
+  assert.equal(empty204.body, null);
 });

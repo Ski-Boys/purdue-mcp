@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { browserFetch } from "../lib/browser.js";
 import { getJSON, qs, stripHtml } from "../lib/http.js";
 import { prettyDate, prettyStamp } from "../lib/time.js";
 import { text, type ToolResult } from "../lib/result.js";
@@ -358,9 +359,9 @@ export function registerAthletics(server: McpServer) {
           ttlMs: 12 * 60 * 60_000,
         }),
         match.slug
-          ? fetch(`${SITE}/sports/${encodeURIComponent(match.slug)}/roster`, {
+          ? browserFetch(`${SITE}/sports/${encodeURIComponent(match.slug)}/roster`, {
               headers: { "User-Agent": "purdue-mcp (+https://github.com/sharziki/purdue-mcp)" },
-              signal: AbortSignal.timeout(20_000),
+              timeoutMs: 20_000,
             }).then(async (r) => (r.ok ? r.text() : ""))
           : Promise.resolve(""),
       ]);

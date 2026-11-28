@@ -5,6 +5,7 @@ import {
   EntraAuthRequiredError,
   type EntraServiceConfig,
 } from "../lib/entra-auth.js";
+import { browserFetch } from "../lib/browser.js";
 import { getJSON, stripHtml } from "../lib/http.js";
 import { text, type ToolResult } from "../lib/result.js";
 import { campusNowLabel, campusToday, prettyTime } from "../lib/time.js";
@@ -844,12 +845,10 @@ function captureSetCookies(res: Response): void {
 async function publicBannerFetch(path: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);
   if (publicBannerCookie) headers.set("Cookie", publicBannerCookie);
-  // Avoid undici keep-alive socket pinning across F5 BIG-IP pool nodes with authenticated Banner requests.
-  headers.set("Connection", "close");
-  const res = await fetch(`${BASE}/${path}`, {
+  const res = await browserFetch(`${BASE}/${path}`, {
     ...init,
     headers,
-    signal: AbortSignal.timeout(30_000),
+    timeoutMs: 30_000,
   });
   captureSetCookies(res);
   return res;

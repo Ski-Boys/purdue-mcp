@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import {
+  browserFetchWithMeta,
   cleanEnvValue,
   openBrowserSession,
   type Cookie,
@@ -1335,71 +1336,31 @@ export async function ensureServiceSession(
 async function fetchWithSessionRedirects(
   config: EntraServiceConfig,
   url: string,
-  cookieHeader: string,
-  init: RequestInit & { timeoutMs?: number },
+  session: EntraSession,
+  init: RequestInit & { timeoutMs?: number } = {},
 ): Promise<{ response: Response; authChallenge: boolean }> {
   const timeoutMs = init.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
-  const { timeoutMs: _ignored, signal: callerSignal, ...fetchInit } = init;
+  const scopedCookies = session.cookies.filter((c) => pathMatches(c.path, config.cookiePathPrefix));
+  const result = await browserFetchWithMeta(url, {
+    ...init,
+    cookies: scopedCookies.length ? scopedCookies : session.cookies,
+    isolatedContext: true,
+    timeoutMs,
+  });
 
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  const signal = callerSignal ? AbortSignal.any([callerSignal, ctrl.signal]) : ctrl.signal;
+  const redirectChallenge = result.redirectLocations.some((loc) => AUTH_REDIRECT_RE.test(loc));
+  const finalChallenge =
+    isAuthChallengeResponse(result.response.status, result.response.headers.get("location")) ||
+    AUTH_REDIRECT_RE.test(result.finalUrl);
 
-  try {
-    let currentUrl = url;
-    let currentMethod = (fetchInit.method ?? "GET").toUpperCase();
-    let currentBody = fetchInit.body;
-
-    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-      const headers = new Headers(fetchInit.headers);
-      const parsedUrl = new URL(currentUrl);
-      if (domainMatches(parsedUrl.hostname, config.cookieDomains)) {
-        headers.set("Cookie", cookieHeader);
-        headers.set("Connection", "close");
-      } else {
-        headers.delete("Cookie");
-      }
-
-      const res = await fetch(currentUrl, {
-        ...fetchInit,
-        method: currentMethod,
-        body: currentBody,
-        headers,
-        redirect: "manual",
-        signal,
-      });
-
-      const location = res.headers.get("location");
-      if (isAuthChallengeResponse(res.status, location)) {
-        return { response: res, authChallenge: true };
-      }
-
-      if (res.status >= 300 && res.status < 400 && location && hop < MAX_REDIRECTS) {
-        const nextUrl = new URL(location, currentUrl).toString();
-        if (AUTH_REDIRECT_RE.test(nextUrl)) {
-          return { response: res, authChallenge: true };
-        }
-        // Drain redirect body before following.
-        await res.body?.cancel().catch(() => {});
-        if (res.status === 303 || ((res.status === 301 || res.status === 302) && currentMethod === "POST")) {
-          currentMethod = "GET";
-          currentBody = undefined;
-        }
-        currentUrl = nextUrl;
-        continue;
-      }
-
-      return { response: res, authChallenge: false };
-    }
-
-    throw new Error(`Too many redirects for ${url}`);
-  } finally {
-    clearTimeout(timer);
-  }
+  return {
+    response: result.response,
+    authChallenge: redirectChallenge || finalChallenge,
+  };
 }
 
 /**
- * Perform an authenticated HTTP request with cached Entra cookies.
+ * Perform an authenticated HTTP request with cached Entra cookies through CloakBrowser.
  * Refreshes the service session once and retries if the server responds with
  * `401` or redirects to an Entra/Ellucian login URL.
  */
@@ -1409,14 +1370,14 @@ export async function authenticatedFetch(
   init: RequestInit & { timeoutMs?: number } = {},
 ): Promise<Response> {
   const session = await ensureServiceSession(config);
-  const first = await fetchWithSessionRedirects(config, url, session.cookieHeader, init);
+  const first = await fetchWithSessionRedirects(config, url, session, init);
   if (!first.authChallenge) {
     return first.response;
   }
 
   await first.response.body?.cancel().catch(() => {});
   const refreshed = await ensureServiceSession(config, { forceRefresh: true });
-  const retry = await fetchWithSessionRedirects(config, url, refreshed.cookieHeader, init);
+  const retry = await fetchWithSessionRedirects(config, url, refreshed, init);
   return retry.response;
 }
 

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { browserFetch } from "../lib/browser.js";
 import { stripHtml } from "../lib/http.js";
 import { CAMPUS_TZ, campusNowLabel, campusToday, parseCampusDate, prettyStamp, prettyTime } from "../lib/time.js";
 import { parseCsv, unzip } from "../lib/zip.js";
@@ -120,9 +121,9 @@ async function feed(): Promise<Feed> {
   if (loading) return loading;
   loading = (async () => {
     try {
-      const res = await fetch(FEED, {
+      const res = await browserFetch(FEED, {
         headers: { "User-Agent": "purdue-mcp/0.6 (+https://github.com/sharziki/purdue-mcp)" },
-        signal: AbortSignal.timeout(60_000),
+        timeoutMs: 60_000,
       });
       if (!res.ok) throw new Error(`CityBus GTFS feed returned ${res.status}`);
       const files = unzip(Buffer.from(await res.arrayBuffer()));
@@ -180,9 +181,9 @@ async function getMyRideSession(forceRefresh = false): Promise<MyRideSession> {
   if (!forceRefresh && sessionLoading) return sessionLoading;
   sessionLoading = (async () => {
     try {
-      const res = await fetch(`${BASE}/`, {
+      const res = await browserFetch(`${BASE}/`, {
         headers: { "User-Agent": UA, Accept: "text/html,application/xhtml+xml" },
-        signal: AbortSignal.timeout(20_000),
+        timeoutMs: 20_000,
       });
       if (!res.ok) throw new Error(`MyRide home returned ${res.status}`);
       const setCookies =
@@ -192,8 +193,8 @@ async function getMyRideSession(forceRefresh = false): Promise<MyRideSession> {
       const cookie = setCookies.map((c) => c.split(";")[0].trim()).filter(Boolean).join("; ");
       const html = await res.text();
       const token = extractMyRideToken(html);
-      if (!cookie || !token) {
-        throw new Error("Could not extract MyRide session cookie or RequestVerificationToken");
+      if (!token) {
+        throw new Error("Could not extract MyRide RequestVerificationToken");
       }
       sessionCache = { obtainedAt: Date.now(), cookie, token };
       return sessionCache;
@@ -234,11 +235,11 @@ async function myRideFetch<T>(
           ? opts.form.toString()
           : new URLSearchParams(opts.form).toString();
     }
-    const res = await fetch(`${BASE}${path}`, {
+    const res = await browserFetch(`${BASE}${path}`, {
       method: opts.method ?? (body !== undefined ? "POST" : "GET"),
       headers,
       body,
-      signal: AbortSignal.timeout(20_000),
+      timeoutMs: 20_000,
     });
     if ((res.status === 401 || res.status === 403 || res.status === 500) && attempt === 0) {
       sessionCache = null;
