@@ -245,14 +245,16 @@ export async function openBrowserSession(
     const browser: Browser = await chromium.connectOverCDP(backend.cdpUrl, {
       timeout: opts.timeoutMs ?? 30_000,
     });
-    const context =
-      browser.contexts()[0] ??
-      (await browser.newContext({ viewport: { width: 1280, height: 900 } }));
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     return {
       context,
       newPage: () => context.newPage(),
       engine: "cdp",
       close: async () => {
+        await Promise.race([
+          context.close().catch(() => {}),
+          new Promise((resolve) => setTimeout(resolve, 2_000)),
+        ]);
         await Promise.race([
           browser.close().catch(() => {}),
           new Promise((resolve) => setTimeout(resolve, 5_000)),
@@ -367,6 +369,10 @@ export async function closeSharedHttpBrowser(): Promise<void> {
   sharedHandle = null;
   if (!cur) return;
   await Promise.race([
+    cur.publicContext.close().catch(() => {}),
+    new Promise((r) => setTimeout(r, 2_000)),
+  ]);
+  await Promise.race([
     cur.browser.close().catch(() => {}),
     new Promise((r) => setTimeout(r, 4_000)),
   ]);
@@ -388,9 +394,7 @@ async function getSharedHttpBrowser(): Promise<SharedBrowserHandle> {
     if (backend.mode === "cdp") {
       const { chromium } = await import("playwright-core");
       const browser = await chromium.connectOverCDP(backend.cdpUrl, { timeout: 30_000 });
-      const publicContext =
-        browser.contexts()[0] ??
-        (await browser.newContext({ viewport: { width: 1280, height: 900 } }));
+      const publicContext = await browser.newContext({ viewport: { width: 1280, height: 900 } });
       sharedHandle = { browser, publicContext, engine: "cdp" };
       resetSharedIdleTimer();
       return sharedHandle;
