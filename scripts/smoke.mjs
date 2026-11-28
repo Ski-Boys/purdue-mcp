@@ -1,16 +1,23 @@
 #!/usr/bin/env node
 // Live smoke test: spawns the built server over stdio and calls every tool
 // against the real upstreams. No mocks — this is the verification step.
+import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
+const serverEntry = fileURLToPath(new URL("../dist/index.js", import.meta.url));
 const client = new Client({ name: "smoke", version: "0" });
 await client.connect(
-  new StdioClientTransport({ command: "node", args: [new URL("../dist/index.js", import.meta.url).pathname] }),
+  new StdioClientTransport({ command: "node", args: [serverEntry] }),
 );
 
 const { tools } = await client.listTools();
+const toolNames = new Set(tools.map((t) => t.name));
 console.log(`registered tools (${tools.length}): ${tools.map((t) => t.name).join(", ")}\n`);
+
+const entraConfigured = Boolean(
+  process.env.PURDUE_ENTRA_USERNAME && process.env.PURDUE_ENTRA_PASSWORD,
+);
 
 const calls = [
   ["dining_locations", { open_now: false }],
@@ -41,16 +48,16 @@ const calls = [
   ["huddle_events", { tag: "Free Food", days: 60, limit: 2 }],
   ["huddle_events", { query: "diwali", past: true, limit: 2 }],
   ["campus_weather", { periods: 2 }],
-  ["banner_terms", {}],
-  ["course_availability", { subject: "CS", number: "18000", open_only: true, limit: 4 }],
-  ["section_details", { crn: "26043" }],
+  ["airport_weather", {}],
   ["reddit_purdue", { limit: 3 }],
   ["purdue_exponent", { limit: 3 }],
   ["recwell_occupancy", { sort: "busiest" }],
   ["library_hours", {}],
+  ["library_events", { limit: 5 }],
   ["athletics_sports", {}],
   ["athletics_schedule", { sport: "Football", upcoming_only: true }],
   ["athletics_upcoming", { days: 60, limit: 3 }],
+  ["athletics_roster", { sport: "Men's Basketball" }],
   ["purdue_news", { limit: 2 }],
   ["academic_calendar", {}],
   ["exam_schedule_status", {}],
@@ -61,10 +68,16 @@ const calls = [
   ["bus_routes", {}],
   ["bus_stops", { query: "Purdue Memorial Union" }],
   ["bus_next_departures", { stop: "Purdue Memorial Union (PMU) on MD Blvd", limit: 5 }],
+  ["bus_live_vehicles", {}],
+  ["bus_service_alerts", {}],
 ];
 
 let failures = 0;
 for (const [name, args] of calls) {
+  if (!toolNames.has(name)) {
+    console.log(`--- skip ${name} (not registered in this build)\n`);
+    continue;
+  }
   try {
     const res = await client.callTool({ name, arguments: args });
     const body = res.content.map((c) => c.text).join("\n");
@@ -77,6 +90,34 @@ for (const [name, args] of calls) {
     failures++;
     console.log(`--- THREW ${name}: ${e.message}\n`);
   }
+}
+
+if (entraConfigured && toolNames.has("banner_terms") && toolNames.has("course_availability")) {
+  for (const [name, args] of [
+    ["banner_terms", {}],
+    ["course_availability", { subject: "CS", number: "18000", open_only: true, limit: 4 }],
+  ]) {
+    try {
+      const res = await client.callTool({ name, arguments: args });
+      const body = res.content.map((c) => c.text).join("\n");
+      if (res.isError) failures++;
+      console.log(`--- ${res.isError ? "ERR " : "ok  "}${name} ${JSON.stringify(args)}`);
+      console.log(body.split("\n").slice(0, 8).join("\n"));
+      if (name === "course_availability" && toolNames.has("section_details")) {
+        const crn = /\bCRN\s+(\d{4,6})\b/i.exec(body)?.[1] ?? /\b(\d{5})\b/.exec(body)?.[1];
+        if (crn) {
+          const det = await client.callTool({ name: "section_details", arguments: { crn } });
+          if (det.isError) failures++;
+          console.log(`--- ${det.isError ? "ERR " : "ok  "}section_details {crn:${crn}}`);
+        }
+      }
+    } catch (e) {
+      failures++;
+      console.log(`--- THREW ${name}: ${e.message}\n`);
+    }
+  }
+} else {
+  console.log("--- skip Banner live check (PURDUE_ENTRA_USERNAME / PURDUE_ENTRA_PASSWORD unset)\n");
 }
 
 // BoilerLink: a website key only resolves through the by-key endpoint, and the

@@ -1,12 +1,13 @@
 {
   "name": "purdue-mcp",
-  "version": "0.6.1",
-  "description": "MCP server for all public, real-time Purdue University data: dining, live gym occupancy, courses, bus times, events, libraries, athletics, news, weather.",
+  "version": "0.7.0",
+  "description": "MCP server for Purdue University data: dining, live gym & library occupancy, courses, Banner 9, syllabi, grades, CityBus real-time transit, campus operations, events, libraries, athletics, news, weather.",
   "license": "MIT",
   "type": "module",
   "bin": {
     "purdue-mcp": "dist/index.js",
     "purdue-mcp-http": "dist/http.js",
+    "purdue-mcp-auth": "dist/auth-cli.js",
     "purdue-mcp-huddle": "dist/huddle-cli.js",
     "purdue-data": "dist/cli.js"
   },
@@ -39,6 +40,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",
+    "cloakbrowser": "^0.7.3",
     "puppeteer-core": "^25.0.0",
     "zod": "^3.23.8"
   },
@@ -48,6 +50,6 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/sharziki/purdue-mcp.git"
+    "url": "git+https://github.com/Ski-Boys/purdue-mcp.git"
   }
 }

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { campusToday } from "../lib/time.js";
 import { text, type ToolResult } from "../lib/result.js";
 
 /**
@@ -50,10 +51,22 @@ async function pdfLines(campus: Campus, kind: "evening" | "final"): Promise<stri
   if (hit && Date.now() - hit.at < TTL_MS) return hit.lines;
 
   const url = `${BASE}/current_${kind}_exam_schedule_${campus}.pdf`;
-  const res = await fetch(url, {
-    headers: { "User-Agent": "purdue-mcp (+https://github.com/sharziki/purdue-mcp)" },
-    signal: AbortSignal.timeout(30_000),
-  });
+  let res: Response | undefined;
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      res = await fetch(url, {
+        headers: { "User-Agent": "purdue-mcp (+https://github.com/sharziki/purdue-mcp)" },
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (res.ok || res.status < 500) break;
+      lastErr = new Error(`registrar returned ${res.status} for ${url}`);
+    } catch (err) {
+      lastErr = err;
+    }
+    if (attempt === 0) await new Promise((r) => setTimeout(r, 250));
+  }
+  if (!res) throw lastErr instanceof Error ? lastErr : new Error(`fetch failed for ${url}`);
   if (!res.ok) throw new Error(`registrar returned ${res.status} for ${url}`);
 
   const raw = new Uint8Array(await res.arrayBuffer());
@@ -237,35 +250,94 @@ export function attributeExams(lines: string[], column = roomColumn(lines)): Exa
   return exams;
 }
 
-async function allExams(campus: Campus, kind: "evening" | "final"): Promise<Exam[]> {
+export function parseTermYear(lines: string[]): number | undefined {
+  const header = lines.find((l) => /(?:Fall|Spring|Summer|Winter)\s+\d{4}/i.test(l)) ?? "";
+  const m = /(?:Fall|Spring|Summer|Winter)\s+(\d{4})/i.exec(header);
+  return m ? Number(m[1]) : undefined;
+}
+
+export function normalizeExamCourseNumber(num: string): string {
+  const clean = num.trim().toUpperCase();
+  const m = /^(\d+)([A-Z]*)$/.exec(clean);
+  if (!m) return clean;
+  const digits = m[1].length < 5 ? m[1].padEnd(5, "0") : m[1];
+  return `${digits}${m[2]}`;
+}
+
+export function normalizeExamCourseCode(raw: string): string {
+  const clean = raw.toUpperCase().trim().replace(/\s+/g, " ");
+  const m = /^([A-Z]{2,5})\s*(\d+[A-Z]*)$/.exec(clean);
+  if (!m) return clean;
+  return `${m[1]} ${normalizeExamCourseNumber(m[2]).replace(/[A-Z]+$/, "")}`;
+}
+
+async function allExams(campus: Campus, kind: "evening" | "final"): Promise<{ exams: Exam[]; termYear?: number }> {
   const lines = await pdfLines(campus, kind);
-  return attributeExams(lines);
+  return { exams: attributeExams(lines), termYear: parseTermYear(lines) };
 }
 
-/** The PDF prints MM/DD without a year; infer the one that keeps it near today. */
-function toISO(date: string, reference = new Date()): string {
+/** The PDF prints MM/DD without a year; prefer the parsed term year, else infer near campusToday(). */
+export function toISO(date: string, referenceOrYear: string | number = campusToday()): string {
   const [month, day] = date.split("/").map(Number);
-  const year = reference.getFullYear();
-  const candidates = [year - 1, year, year + 1].map((y) => new Date(y, month - 1, day));
-  const best = candidates.reduce((a, b) =>
-    Math.abs(b.getTime() - reference.getTime()) < Math.abs(a.getTime() - reference.getTime()) ? b : a,
-  );
-  return `${best.getFullYear()}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  let chosenYear: number;
+  if (typeof referenceOrYear === "number") {
+    chosenYear = referenceOrYear;
+  } else {
+    const [refY, refM, refD] = referenceOrYear.split("-").map(Number);
+    const refUtc = Date.UTC(refY, refM - 1, refD, 12, 0, 0);
+    const candidates = [refY - 1, refY, refY + 1].map((y) => ({
+      y,
+      t: Date.UTC(y, month - 1, day, 12, 0, 0),
+    }));
+    chosenYear = candidates.reduce((a, b) =>
+      Math.abs(b.t - refUtc) < Math.abs(a.t - refUtc) ? b : a,
+    ).y;
+  }
+  return `${chosenYear}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
 }
 
-function daysUntil(iso: string, reference = new Date()): number {
-  const target = new Date(`${iso}T00:00:00`);
-  const today = new Date(reference.getFullYear(), reference.getMonth(), reference.getDate());
-  return Math.round((target.getTime() - today.getTime()) / 86_400_000);
+export function daysUntil(iso: string, referenceIso = campusToday()): number {
+  const [ty, tm, td] = iso.split("-").map(Number);
+  const [ry, rm, rd] = referenceIso.split("-").map(Number);
+  return Math.round((Date.UTC(ty, tm - 1, td) - Date.UTC(ry, rm - 1, rd)) / 86_400_000);
 }
 
-function describe(exam: Exam): string {
-  const iso = toISO(exam.date);
-  const left = daysUntil(iso);
+function examStartMinutes(start: string): number {
+  const m = /^(\d{1,2}):(\d{2})([ap])$/i.exec(start.trim());
+  if (!m) return 0;
+  let hr = Number(m[1]) % 12;
+  if (m[3].toLowerCase() === "p") hr += 12;
+  return hr * 60 + Number(m[2]);
+}
+
+function describe(exam: Exam, termYear?: number, referenceIso = campusToday()): string {
+  const iso = toISO(exam.date, termYear ?? referenceIso);
+  const left = daysUntil(iso, referenceIso);
   const when = left < 0 ? `${Math.abs(left)}d ago` : left === 0 ? "today" : `in ${left}d`;
   const where = exam.rooms.length ? ` · ${exam.rooms.join(", ")}` : "";
   const section = exam.section ? ` ${exam.section}` : "";
   return `${exam.subject} ${exam.course}${section} — ${exam.day} ${iso} ${exam.start}-${exam.end} (${when})${where}`;
+}
+
+export type UpcomingExamRow = {
+  exam: Exam;
+  kind: "evening" | "final";
+  iso: string;
+  line: string;
+};
+
+/** Deduplicate identical room-split rows while preserving distinct exam sittings/times on the same day. */
+export function dedupeUpcomingExamRows(rows: UpcomingExamRow[]): UpcomingExamRow[] {
+  const seen = new Set<string>();
+  return [...rows]
+    .sort((a, b) => a.iso.localeCompare(b.iso) || examStartMinutes(a.exam.start) - examStartMinutes(b.exam.start))
+    .filter((r) => {
+      const section = r.exam.section ? ` ${r.exam.section}` : "";
+      const key = `${r.exam.subject} ${r.exam.course}${section}|${r.iso}|${r.exam.start}-${r.exam.end}|${r.kind}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
 }
 
 export function registerExamTools(server: McpServer) {
@@ -277,7 +349,7 @@ export function registerExamTools(server: McpServer) {
         "Scheduled evening and final exam dates, times, and rooms for a course, with days remaining. Evening exams are the mid-semester ones held outside class time; finals are the end-of-term block. Use this to plan what to study next. Source: Purdue Registrar exam schedule PDFs.",
       inputSchema: {
         subject: z.string().describe("Subject abbreviation, e.g. MA, CS, PHYS"),
-        number: z.string().describe("Course number, e.g. 26100"),
+        number: z.string().describe("Course number, e.g. 26100 or 261"),
         kind: z.enum(["evening", "final", "both"]).optional(),
         campus: z.enum(["PWL", "PIN"]).optional(),
       },
@@ -287,27 +359,30 @@ export function registerExamTools(server: McpServer) {
       const want = kind ?? "both";
       const kinds: ("evening" | "final")[] =
         want === "both" ? ["evening", "final"] : [want];
+      const wantSubject = subject.toUpperCase().trim();
+      const wantNumber = normalizeExamCourseNumber(number).replace(/[A-Z]+$/, "");
 
       const sections: string[] = [];
       for (const k of kinds) {
-        const exams = (await allExams(site, k)).filter(
+        const { exams: parsed, termYear } = await allExams(site, k);
+        const exams = parsed.filter(
           (e) =>
-            e.subject === subject.toUpperCase().trim() &&
-            e.course.replace(/[A-Z]+$/, "") === number.trim(),
+            e.subject === wantSubject &&
+            e.course.replace(/[A-Z]+$/, "") === wantNumber,
         );
         if (exams.length) {
           sections.push(`${k === "evening" ? "Evening exams" : "Final exam"}:\n` +
-            exams.map((e) => `  ${describe(e)}`).join("\n"));
+            exams.map((e) => `  ${describe(e, termYear)}`).join("\n"));
         }
       }
 
       if (!sections.length) {
         return text(
-          `No scheduled ${want === "both" ? "" : want + " "}exams found for ${subject.toUpperCase()} ${number} at ${CAMPUSES[site]}. ` +
+          `No scheduled ${want === "both" ? "" : want + " "}exams found for ${wantSubject} ${wantNumber} at ${CAMPUSES[site]}. ` +
             `Courses without evening exams appear only in the final exam schedule, and the final schedule is published later in the term.`,
         );
       }
-      return text(`${subject.toUpperCase()} ${number} — ${CAMPUSES[site]}\n\n${sections.join("\n\n")}`);
+      return text(`${wantSubject} ${wantNumber} — ${CAMPUSES[site]}\n\n${sections.join("\n\n")}`);
     },
   );
 
@@ -322,7 +397,7 @@ export function registerExamTools(server: McpServer) {
         courses: z
           .array(z.string())
           .optional()
-          .describe('Restrict to these courses, e.g. ["MA 26100", "CS 18000"]'),
+          .describe('Restrict to these courses, e.g. ["MA 26100", "CS 180"]'),
         kind: z.enum(["evening", "final", "both"]).optional(),
         campus: z.enum(["PWL", "PIN"]).optional(),
         limit: z.number().int().min(1).max(200).optional(),
@@ -334,17 +409,19 @@ export function registerExamTools(server: McpServer) {
       const want = kind ?? "both";
       const kinds: ("evening" | "final")[] = want === "both" ? ["evening", "final"] : [want];
 
-      const wanted = (courses ?? []).map((c) => c.toUpperCase().replace(/\s+/g, " ").trim());
-      const rows: { iso: string; line: string }[] = [];
+      const wanted = (courses ?? []).map(normalizeExamCourseCode);
+      const rows: UpcomingExamRow[] = [];
+      const today = campusToday();
 
       for (const k of kinds) {
-        for (const exam of await allExams(site, k)) {
-          const iso = toISO(exam.date);
-          const left = daysUntil(iso);
+        const { exams, termYear } = await allExams(site, k);
+        for (const exam of exams) {
+          const iso = toISO(exam.date, termYear ?? today);
+          const left = daysUntil(iso, today);
           if (left < 0 || left > horizon) continue;
           const label = `${exam.subject} ${exam.course.replace(/[A-Z]+$/, "")}`;
           if (wanted.length && !wanted.includes(label)) continue;
-          rows.push({ iso, line: `${describe(exam)}  [${k}]` });
+          rows.push({ exam, kind: k, iso, line: `${describe(exam, termYear, today)}  [${k}]` });
         }
       }
 
@@ -354,18 +431,7 @@ export function registerExamTools(server: McpServer) {
         );
       }
 
-      // One course can hold several rows (multiple sections or rooms); keeping
-      // them distinct would bury the schedule in near-duplicates.
-      const seen = new Set<string>();
-      const unique = rows
-        .sort((a, b) => a.iso.localeCompare(b.iso))
-        .filter((r) => {
-          const key = r.line.split("—")[0] + r.iso;
-          if (seen.has(key)) return false;
-          seen.add(key);
-          return true;
-        })
-        .slice(0, limit ?? 50);
+      const unique = dedupeUpcomingExamRows(rows).slice(0, limit ?? 50);
 
       return text(
         `Exams in the next ${horizon} days — ${CAMPUSES[site]}\n\n` +
@@ -389,10 +455,11 @@ export function registerExamTools(server: McpServer) {
       for (const k of ["evening", "final"] as const) {
         try {
           const lines = await pdfLines(site, k);
-          const exams = await allExams(site, k);
+          const exams = attributeExams(lines);
           const header = lines.find((l) => /Fall|Spring|Summer|Winter/.test(l)) ?? "";
           const term = /((?:Fall|Spring|Summer|Winter)\s+\d{4})/.exec(header)?.[1] ?? "term not stated";
-          const dates = [...new Set(exams.map((e) => toISO(e.date)))].sort();
+          const termYear = parseTermYear(lines);
+          const dates = [...new Set(exams.map((e) => toISO(e.date, termYear ?? campusToday())))].sort();
           parts.push(
             `\n${k === "evening" ? "Evening" : "Final"}: ${exams.length} exams · ${term}` +
               (dates.length ? `\n  ${dates[0]} → ${dates[dates.length - 1]}` : "\n  no dated rows"),

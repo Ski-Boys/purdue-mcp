@@ -18,9 +18,10 @@ const MANUAL = {
   PMU:  { lat: 40.42490, lon: -86.91095 }, // Purdue Memorial Union
   KRAN: { lat: 40.42368, lon: -86.91094 },
   RAWL: { lat: 40.42369, lon: -86.90978 },
+  BHEE: { name: "Electrical Engineering Building", lat: 40.42850, lon: -86.91200 },
 };
 // Purdue.io and OSM disagree on some codes; both spellings should resolve.
-const ALIASES = { BHEE: "BRNG", HICKS: "HIKS" };
+const ALIASES = { HICKS: "HIKS" };
 
 const buildings = (await get("https://api.purdue.io/odata/Buildings")).value
   .filter((b) => b.ShortCode && b.Name);
@@ -57,7 +58,7 @@ for (const [code, name] of official) {
   if (hit) out[code] = { name, lat: hit[0], lon: hit[1] };
 }
 for (const [code, pt] of Object.entries(MANUAL)) {
-  out[code] = { name: official.get(code) || code, lat: pt.lat, lon: pt.lon };
+  out[code] = { name: pt.name || official.get(code) || code, lat: pt.lat, lon: pt.lon };
 }
 for (const [from, to] of Object.entries(ALIASES)) {
   if (out[to] && !out[from]) out[from] = { ...out[to], name: official.get(from) || out[to].name };

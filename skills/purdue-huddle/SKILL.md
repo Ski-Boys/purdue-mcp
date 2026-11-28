@@ -64,7 +64,11 @@ events is honestly fine — the tool always tells you how old its copy is.
 | `--out <path>` | Write somewhere else. Pair with `PURDUE_MCP_HUDDLE_MIRROR`. |
 | `--college <name>` | Another Huddle campus. Default `Purdue University`. |
 | `--quiet` | Errors only, for cron. |
-| `PURDUE_MCP_CHROME` | Path to a browser, if it is somewhere unusual. |
+| `PURDUE_MCP_CDP_URL` | Remote or local CDP WebSocket/HTTP URL (e.g. `muse-browser` CloakBrowser gateway). Takes priority over launching locally. |
+| `CLOAKBROWSER_LICENSE_KEY` | Optional CloakBrowser Pro/free key for managed stealth Chromium. |
+| `CLOAKBROWSER_CACHE_DIR` | Override where CloakBrowser caches its Chromium binary. |
+| `CLOAKBROWSER_BINARY_PATH` | Path to a pre-downloaded CloakBrowser binary. |
+| `PURDUE_MCP_CHROME` | Path to a fallback Chrome/Chromium/Edge/Brave binary, if it is somewhere unusual. |
 | `PURDUE_MCP_HUDDLE_MIRROR` | Where `huddle_events` reads from — a file path or a URL. Overrides the local copy, so a club or a household can share one file. |
 
 ## When it goes wrong

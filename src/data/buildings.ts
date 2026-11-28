@@ -389,9 +389,9 @@ export const BUILDINGS: Record<string, Building> = {
     "lon": -86.90978
   },
   "BHEE": {
-    "name": "Max W & Maileen Brown Hall",
-    "lat": 40.425575,
-    "lon": -86.916061
+    "name": "Electrical Engineering Building",
+    "lat": 40.4285,
+    "lon": -86.912
   },
   "HICKS": {
     "name": "Hicks Undergraduate Library",

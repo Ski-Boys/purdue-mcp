@@ -1,10 +1,10 @@
 # purdue-mcp
 
-One MCP server for **all public, real-time Purdue University data** — dining menus, live gym occupancy, the course catalog, bus times, campus events, student orgs, library hours, athletics, news, and weather. Point any MCP client (Claude Code, Claude Desktop, Cursor, …) at it and ask "what's for dinner at Wiley", "how busy is the CoRec", or "when's the next bus from the PMU".
+One MCP server for **Purdue University (West Lafayette) data** — dining menus, live gym and library occupancy, the course catalog, historical grade distributions, Banner 9 live seats and personal schedules, Simple Syllabus, CityBus real-time GPS & ETAs, campus closures/parking/accessibility, IT status, campus events, student orgs, library hours & workshops, athletics rosters & schedules, news, and weather. Point any MCP client (Claude Code, Claude Desktop, Cursor, …) at it and ask "what's for dinner at Wiley", "how busy is WALC", or "when's the next bus from the PMU".
 
-**33 tools across 13 public sources.**
+**53 tools across 19 sources.**
 
-Everything it reads is public and unauthenticated. It never touches a student account, grades, schedules, bursar records, or anything behind a Purdue login.
+Most tools read public, unauthenticated Purdue data. For Banner 9 registration/schedule tools and Simple Syllabus, optional **Microsoft Entra SSO** authentication (`purdue-mcp-auth` or `PURDUE_ENTRA_*`) is supported and strictly read-only. Brightspace LMS coursework stays out of scope (use [`RohanMuppa/brightspace-mcp-server`](https://github.com/RohanMuppa/brightspace-mcp-server) for Brightspace).
 
 > Unofficial and community-run. Not affiliated with, endorsed by, or operated by Purdue University.
 
@@ -50,7 +50,7 @@ codex mcp add purdue -- npx -y purdue-mcp@latest
 ```
 
 The `@latest` tag re-resolves the newest version on every launch, so it stays
-current on its own. Needs Node 20+. No API key, no account, no auth.
+current on its own. Needs Node 20+. No API key is needed for public tools.
 
 Config paths, VS Code, offline/global install, and troubleshooting are in
 [install.md](install.md).
@@ -59,9 +59,11 @@ Config paths, VS Code, offline/global install, and troubleshooting are in
 
 Paste this into any coding agent:
 
-> Install the `purdue-mcp` MCP server for me — public real-time Purdue University
-> data (dining menus, live gym occupancy, courses, bus times, events, athletics,
-> library hours, weather). On npm as `purdue-mcp`, needs Node 20+, no API key.
+> Install the `purdue-mcp` MCP server for me — Purdue University data (dining
+> menus, live gym & library occupancy, courses, grades, real-time bus times,
+> campus parking/closures, events, athletics, library hours, weather, and optional
+> read-only Banner 9 / Simple Syllabus via Entra SSO). On npm as `purdue-mcp`,
+> needs Node 20+, no API key for public tools.
 > Detect my MCP client and register it with `npx -y purdue-mcp@latest` as the
 > command, using the `@latest` tag so it stays current. Then verify it connects
 > and tell me which tools it exposes.
@@ -74,6 +76,47 @@ git clone https://github.com/sharziki/purdue-mcp && cd purdue-mcp
 npm install && npm run build
 ```
 
+## Optional Auth & Browser Configuration
+
+### Purdue Microsoft Entra SSO (`purdue-mcp-auth`)
+
+Banner 9 (`banner_terms`, `course_availability`, `section_details`, `my_schedule`, `my_registration_status`) and Simple Syllabus (`course_syllabus`) require a Purdue Microsoft Entra SSO session. All Banner 9 and Simple Syllabus tools are **strictly read-only** (zero add/drop/submit endpoints). Brightspace coursework/LMS remains out of scope in [`RohanMuppa/brightspace-mcp-server`](https://github.com/RohanMuppa/brightspace-mcp-server).
+
+Authenticate interactively or check status with the bundled CLI:
+
+```bash
+npx -y -p purdue-mcp@latest purdue-mcp-auth status
+npx -y -p purdue-mcp@latest purdue-mcp-auth login --headed        # interactive browser login + MFA
+npx -y -p purdue-mcp@latest purdue-mcp-auth login --service banner
+npx -y -p purdue-mcp@latest purdue-mcp-auth logout
+```
+
+Or configure non-interactive / TOTP-automated login via environment variables:
+
+| Variable | Purpose |
+| --- | --- |
+| `PURDUE_ENTRA_USERNAME` | Purdue username or `@purdue.edu` email (optional when using `--headed`). |
+| `PURDUE_ENTRA_PASSWORD` | Purdue password (optional when using `--headed`). |
+| `PURDUE_ENTRA_TOTP_SECRET` | Base32 TOTP secret or `otpauth://totp/...` URI for automated MFA codes. |
+| `PURDUE_ENTRA_REMEMBER_MFA` | `"true"` (default) or `"false"` — whether to check "don't ask again" on MFA/KMSI prompts. |
+| `PURDUE_ENTRA_HEADLESS` | `"true"` (default when username + password + TOTP are set) or `"false"`. |
+| `PURDUE_ENTRA_KEY` | Optional hex/base64 AES-256-GCM key override for encrypting `~/.cache/purdue-mcp/entra-session.enc.json`. |
+
+Sessions are encrypted at rest with AES-256-GCM in `~/.cache/purdue-mcp/entra-session.enc.json` (key in `~/.cache/purdue-mcp/session.key` unless `PURDUE_ENTRA_KEY` is set) with a persistent browser profile in `~/.cache/purdue-mcp/entra-profile/`. If Microsoft Authenticator number matching is required, the tool/CLI surfaces the exact 2-digit number and enforces a 5-minute cooldown between automated MFA triggers.
+
+> **HTTP server note:** If running `purdue-mcp-http` on a non-loopback `HOST` with `PURDUE_ENTRA_*` credentials set, restrict network access (it logs a startup warning because the HTTP transport has no built-in client auth).
+
+### Browser Backend (Huddle & Entra SSO)
+
+Browser-backed flows (`purdue-mcp-huddle` and `purdue-mcp-auth`) resolve a browser backend in the following order:
+
+| Variable | Purpose |
+| --- | --- |
+| `PURDUE_MCP_CDP_URL` | Connect to an existing remote/local DevTools endpoint (`ws://`, `wss://`, `http://`, or `https://`) instead of launching a local browser. |
+| `CLOAKBROWSER_LICENSE_KEY` | Use CloakBrowser stealth Chromium (also auto-selected when a CloakBrowser binary is cached or `CLOAKBROWSER_BINARY_PATH` is set). |
+| `CLOAKBROWSER_BINARY_PATH` | Optional path to a custom CloakBrowser executable. |
+| `PURDUE_MCP_CHROME` | Explicit path to a local Chrome, Chromium, Edge, or Brave executable (falls back to `PUPPETEER_EXECUTABLE_PATH` or standard OS install paths). |
+
 ## Tools
 
 ### Dining — Purdue HFS dining API
@@ -81,20 +124,24 @@ npm install && npm run build
 | Tool | What it answers |
 | --- | --- |
 | `dining_locations` | Every dining court / Quick Bites / On-the-GO!, open right now or next meal time |
+| `dining_nearby` | "I am at X, where should I eat?" — nearest open locations with walk time and meal-swipe/dining-dollar flags |
 | `dining_menu` | Full menu for a location and date, by meal and station, with vegan/vegetarian/allergen filters |
 | `dining_find_item` | "Who's serving chicken tenders today?" — searches every dining court at once |
 | `dining_item_nutrition` | Full nutrition panel for any menu item |
 | `dining_line_length` | Crowdsourced live line-length reports (populated around peak meal hours) |
 
-### Registration — live seats (Purdue Banner)
+### Registration & Syllabi — Banner 9 & Simple Syllabus (Entra SSO)
 
 | Tool | What it answers |
 | --- | --- |
+| `banner_terms` | Terms available in Banner 9, newest first (open vs. view-only) |
 | `course_availability` | **How many seats are actually open right now** in each section, with waitlists, CRNs, meeting times, instructors |
-| `section_details` | Seats, waitlist, prerequisites, and major/level restrictions for one CRN — "why can't I register for this" |
-| `banner_terms` | Which terms are open for registration vs. view-only |
+| `section_details` | Seats, waitlist, prerequisites, restrictions, and course description for one CRN — "why can't I register for this" |
+| `my_schedule` | Strictly read-only enrolled class schedule, CRNs, credit hours, meeting times, and instructors for a term |
+| `my_registration_status` | Strictly read-only registration eligibility, time tickets, PIN requirement, and holds for a term |
+| `course_syllabus` | Strictly read-only Simple Syllabus lookup by course (instructor, description, grading policy, textbooks, schedule, URL) |
 
-### Academics — Purdue.io course catalog
+### Academics & Grades — Purdue.io & BoilerGrades
 
 | Tool | What it answers |
 | --- | --- |
@@ -102,7 +149,28 @@ npm install && npm run build
 | `list_subjects` | Every subject code (CS, MA, ENGR, …) |
 | `search_courses` | Courses by subject, number, or title keyword — with descriptions and credit hours |
 | `course_sections` | CRNs, section types, meeting days/times, rooms, and instructors for a term |
-| `find_building` | Resolve a building code, e.g. `LWSN` → Lawson Computer Science Bldg |
+| `find_building` | Resolve a building code or name, e.g. `LWSN` → Lawson Computer Science Bldg, `BHEE` → Electrical Engineering Bldg |
+| `course_grades` | Historical Purdue grade distributions, section-weighted GPA, %A, and %DFW by course or instructor (BoilerGrades, Summer 2016–Spring 2026) |
+
+### Campus Operations, IT & Safety
+
+| Tool | What it answers |
+| --- | --- |
+| `it_service_status` | Live Purdue IT service status (Brightspace, myPurdue, BoilerKey, PAL3.0/eduroam, VPN, printing) plus RCAC HPC outages & maintenance (Scholar, Anvil, Bell, Gilbreth, Data Depot) |
+| `campus_closures` | Active road, sidewalk, and bike-lane construction closures plus winter weather / snow route alerts |
+| `campus_parking` | Surface parking lots (A/B/C/R/UV permits & snow routes), ParkMobile metered spots, ADA spaces, parking notices, and visitor/EV/student guides |
+| `campus_accessibility` | Accessible building entrances and nearby ADA parking spaces by building code or name |
+| `campus_emergency_status` | Official Purdue West Lafayette and Indianapolis operational / emergency status banner |
+
+### Facilities & Spaces
+
+| Tool | What it answers |
+| --- | --- |
+| `recwell_occupancy` | Live headcount and % capacity for all 37 counted RecWell spaces — "how busy is the CoRec right now" |
+| `space_occupancy` | Live floor-by-floor crowding & headcounts for libraries (including WALC 2nd Floor Open Computers) and dining courts via Waitz |
+| `library_hours` | Today's hours and open/closed status for every library (`WALC`, `HSSE`, `HIKS`, `MATH`, `VETM`, …), or the full week |
+| `library_events` | Upcoming Purdue Libraries workshops, Knowledge Lab sessions, GIS/data talks, and remaining registration seats |
+| `union_building_hours` | Operating hours for Purdue Memorial Union (PMU), Stewart Center (STEW), Krach Leadership Center (KRACH), plus Purdue Surplus Store and Central Lost & Found |
 
 ### Campus life
 
@@ -115,31 +183,27 @@ npm install && npm run build
 | `club_event_details` | One club event in full: complete description, street address and coordinates, perks, RSVP count and spots left |
 | `boilerlink_categories` | The exact org/event category and theme names the two searches accept |
 | `huddle_events` | Student-posted flyers from Huddle — callouts, free-food nights, tryouts and socials that never reach the official calendar. Same typo-tolerant search, plus tag/org filters and a ~2,600-event archive |
-| `reddit_purdue` | What students are actually talking about on r/Purdue (unofficial) |
-| `purdue_exponent` | Purdue Exponent student newspaper — campus reporting, editorially independent |
-
-### Facilities
-
-| Tool | What it answers |
-| --- | --- |
-| `recwell_occupancy` | Live headcount and % capacity for all 37 counted RecWell spaces — "how busy is the CoRec right now" |
-| `library_hours` | Today's hours and open/closed status for every library, or the full week |
+| `reddit_purdue` | What students are actually talking about on r/Purdue (unofficial; upstream RSS may occasionally rate-limit/block requests) |
+| `purdue_exponent` | Purdue Exponent student newspaper — campus reporting, editorially independent (note: upstream RSS feed may occasionally lag or be blocked) |
 
 ### Athletics
 
 | Tool | What it answers |
 | --- | --- |
-| `athletics_sports` | Every varsity team and its current season schedule |
+| `athletics_sports` | Every varsity team and its current schedule |
 | `athletics_schedule` | Full season for one team — opponents, rankings, home/away, venue, results |
 | `athletics_upcoming` | Next Boilermaker games across all sports, soonest first |
+| `athletics_roster` | Current varsity roster for a Purdue team — jersey numbers, positions, class years, height/weight, hometown, high school, and major |
 
 ### Getting around
 
 | Tool | What it answers |
 | --- | --- |
-| `bus_routes` | Every CityBus route serving campus and Greater Lafayette |
+| `bus_routes` | Every CityBus route serving campus and Greater Lafayette, noting active MyRide routes |
 | `bus_stops` | Find stops by name, or the stops nearest a lat/lon |
-| `bus_next_departures` | Next scheduled departures from a stop, with minutes-until |
+| `bus_next_departures` | Next departures from a stop, preferring live CityBus MyRide GPS ETAs (with cancelled/off-route flags) and falling back to GTFS schedules |
+| `bus_live_vehicles` | Live CityBus vehicle GPS positions, speed, heading, passenger occupancy, and amenities |
+| `bus_service_alerts` | CityBus service notices, holiday schedules, and active/upcoming route interruptions |
 
 ### Exams
 
@@ -171,7 +235,8 @@ upcoming_exams(days: 21, courses: ["MA 26100", "CS 18000"])
 
 | Tool | What it answers |
 | --- | --- |
-| `campus_weather` | Current conditions, forecast, and active NWS alerts for West Lafayette |
+| `campus_weather` | Current conditions, US Air Quality Index (AQI/PM2.5/PM10/O₃/NO₂/UV), forecast, and active NWS alerts for West Lafayette |
+| `airport_weather` | Live METAR and TAF aviation weather for Purdue University Airport (`KLAF` or any ICAO station) |
 
 Dates default to **today in the campus timezone** (`America/Indiana/Indianapolis`), so the server gives the right answer no matter where it runs.
 
@@ -180,24 +245,29 @@ Dates default to **today in the campus timezone** (`America/Indiana/Indianapolis
 | Source | Endpoint | Notes |
 | --- | --- | --- |
 | Purdue Dining (HFS) | `api.hfs.purdue.edu/menus/v2` | Official, public, unauthenticated |
-| Purdue Banner | `selfservice.mypurdue.purdue.edu/prod` | Public class search — **no login**. Authoritative for seats/waitlist/prereqs. HTML, so parsing is version-sensitive. |
+| Purdue Banner 9 | `wl.mypurdue.purdue.edu/StudentRegistrationSsb` | Live seats, waitlist, prereqs, and strictly read-only personal schedule/status. Entra SSO authenticated (`purdue-mcp-auth`). |
+| Purdue Simple Syllabus | `purdue.simplesyllabus.com` | Strictly read-only course syllabi. Entra SSO authenticated (`purdue-mcp-auth`). |
 | Purdue.io | `api.purdue.io/odata` | Community-run open-source catalog mirror ([Purdue-io/PurdueApi](https://github.com/Purdue-io/PurdueApi)) |
+| BoilerGrades | `boilergrades.com/api` | Historical Purdue grade distributions (Summer 2016–Spring 2026) |
 | Purdue Events | `events.purdue.edu/api/2` | Localist public API |
 | Huddle | `gethuddle.social/api/firestore/events` | Student-run event app; one request returns the whole college corpus. Behind Vercel's bot challenge, so it is pulled by `purdue-mcp-huddle` on your own machine rather than fetched live — see below. |
-| BoilerLink | `boilerlink.purdue.edu/api/discovery` | Anthology Engage public discovery API. Same host students use; `purdue.campuslabs.com/engage` serves it too. Org **website keys are not in the search index** — they only resolve through `/organization/bykey/{key}`, which is also the only place email and socials live. Upstream search is plain keyword OR, so all 1,206 orgs (13 requests) and ~1,500 upcoming events (4 requests) are crawled once and ranked locally. |
+| BoilerLink | `boilerlink.purdue.edu/api/discovery` | Anthology Engage public discovery API. Same host students use; `purdue.campuslabs.com/engage` serves it too. All ~1,200 orgs and ~1,500 upcoming events are indexed and ranked locally. |
 | Purdue RecWell | `goboardapi.azurewebsites.net` (Connect2) | Live occupancy counters; account key is the one Purdue's own public widget ships |
-| Purdue Libraries | `calendar.lib.purdue.edu` | Springshare LibCal public hours endpoints |
-| Purdue Athletics | `purduesports.com/website-api` | Official athletics site's public JSON API |
+| Waitz / Purdue OpenSeat | `waitz.io/live/purdue` | Live floor-by-floor occupancy for libraries and dining courts |
+| Purdue Libraries | `calendar.lib.purdue.edu` | Springshare LibCal public hours and calendar events endpoints |
+| Purdue Athletics | `purduesports.com/website-api` + `/sports/*/roster` | Official athletics site's public JSON API and roster Nuxt payload |
 | Purdue Newsroom / Registrar | `purdue.edu/{newsroom,registrar}/wp-json` | WordPress REST API |
-| Registrar exam schedules | `purdue.edu/registrar/pdf/exam/current_*.pdf` | The only published form; there is no exam API. UniTime-generated PDFs at stable `current_*` URLs, replaced in place each term. Text is extracted directly (no PDF dependency) and rows are attributed by carrying the subject and course forward, since the report prints each only once per block. |
-| CityBus | `bus.gocitybus.com` GTFS | Static schedule feed; **no public real-time feed exists** |
-| r/Purdue | `reddit.com/r/Purdue/.rss` | Unofficial student chatter |
+| Purdue Operations / Parking / PMU / Surplus / Emergency | `purdue.edu/{operations,operations/parking,operations/pmu,operations/surplus,emergency}/wp-json/wp/v2` + Purdue ArcGIS FeatureServers | Construction/winter closures, surface lots/meters/ADA/accessible entries, emergency banner, union & surplus hours |
+| Purdue IT & RCAC | `one.purdue.edu/api/graphql` + `rcac.purdue.edu/news/rss` | IT service statuses and RCAC HPC outages/maintenance |
+| Registrar exam schedules | `purdue.edu/registrar/pdf/exam/current_*.pdf` | UniTime-generated PDFs at stable `current_*` URLs, replaced in place each term. Text is extracted directly (no external PDF dependency). |
+| CityBus | `bus.gocitybus.com` MyRide + GTFS | Live MyRide GPS vehicles, real-time ETAs, service alerts, and static GTFS timetable fallback |
+| r/Purdue | `reddit.com/r/Purdue/.rss` | Unofficial student chatter (subject to upstream RSS rate limits) |
 | Purdue Exponent | `purdueexponent.org` RSS | Independent student newspaper |
-| NOAA / NWS | `api.weather.gov` | Public federal API |
+| NOAA / NWS + Open-Meteo + AWC | `api.weather.gov`, `air-quality-api.open-meteo.com`, `aviationweather.gov/api/data` | Public weather forecasts/alerts, AQI/UV, and KLAF METAR/TAF |
 
 ### Huddle needs one command from you
 
-Huddle is the only source here that cannot be fetched at request time. Every
+Huddle is the only public source here that cannot be fetched at request time. Every
 plain HTTP client — curl, `fetch`, this server — gets `429` with
 `x-vercel-mitigated: challenge`, whatever the headers. And the challenge is
 IP-reputation gated: a real browser clears it in about a second from a home or
@@ -208,15 +278,15 @@ There is therefore no server anyone can run that stays fresh. So the fetch
 happens on your machine, when you ask for it:
 
 ```bash
-npx -y purdue-mcp-huddle          # ~4s, uses a Chrome you already have
+npx -y purdue-mcp-huddle          # ~4s, uses a browser you already have
 ```
 
 That writes `~/.cache/purdue-mcp/huddle-purdue.json` (~2,600 events) and
 `huddle_events` prefers it from then on. Nothing is installed as a service,
 nothing runs in the background, and no browser profile or login is touched — a
 throwaway profile opens the public events page, reads the API from inside it,
-and exits. `puppeteer-core` drives a browser you already have; no browser is
-downloaded.
+and exits. `puppeteer-core` drives a browser you already have (or CloakBrowser/CDP
+if configured); no browser is downloaded unless you use CloakBrowser.
 
 To keep it current, put it on cron — or don't, and refresh when you care. Every
 response states how old its copy is and warns past six hours. Full setup,
@@ -229,34 +299,31 @@ which an agent can follow on your behalf.
 | `~/.cache/purdue-mcp/huddle-purdue.json` | You ran the refresher. |
 | A copy on this repo's `data` branch | You haven't. Refreshed by hand, often stale, and labelled "shared copy" in every response. |
 
-Requires a Chromium-family browser (Chrome, Chromium, Edge, Brave). Firefox
-cannot be used — it does not speak the DevTools protocol.
+Requires a Chromium-family browser (Chrome, Chromium, Edge, Brave), CloakBrowser,
+or `PURDUE_MCP_CDP_URL`. Firefox cannot be used — it does not speak the DevTools protocol.
 
-Responses are cached in-process with short TTLs (30s–24h depending on how fast the data moves) to stay a polite client. Nothing is persisted to disk.
+API responses are cached in-process with short TTLs (30s–24h depending on how fast the data moves) to stay a polite client. On disk, only optional local state is persisted under `~/.cache/purdue-mcp/`: `huddle-purdue.json` (when you run `purdue-mcp-huddle`) and encrypted Entra SSO session files (`entra-session.enc.json`, `session.key`, `entra-profile/`) when you authenticate with `purdue-mcp-auth`.
 
 ## Ruled out (investigated, no public source)
 
-- **Laundry machine availability** — Purdue moved residence-hall laundry to CSCPay Mobile, which has no public web status page. The old `washalertweb` host the community app scraped no longer resolves.
-- **Real-time bus positions** — CityBus publishes GTFS static only. No GTFS-Realtime feed is listed on Transitland or the Mobility Database, and MyRide's backend is not public. `bus_next_departures` returns timetable times.
-- **Parking garage availability** — Purdue Parking publishes no live space counts.
-- **Grades, personal schedules, bursar** — behind the myPurdue login. Out of scope by design.
+- **Laundry machine availability** — Purdue moved residence-hall laundry to CSCPay Mobile, which has no public web status page or read API. The old `washalertweb` host the community app scraped no longer resolves.
+- **Parking garage live space counts** — Purdue Parking publishes surface lot/meter/ADA maps and rules (`campus_parking`), but no live per-garage occupancy counts.
+- **Bursar / financial records & Brightspace LMS** — Behind myPurdue / Brightspace and out of scope (`RohanMuppa/brightspace-mcp-server` covers Brightspace).
 - **Library study-room availability** — LibCal's spaces API requires OAuth credentials the library would have to issue.
-- **Laundry (again)** — CSCPay has no public read API of any kind.
-
-Seat availability *was* on this list — it turned out Banner's class search needs no login, so `course_availability` now covers it.
 
 ## Adding a source
 
-Each source is one file in `src/sources/` exporting a `registerX(server)` that calls `server.registerTool(...)`. Register it in `src/index.ts`. Use `getJSON()` from `src/lib/http.ts` so you inherit the timeout, User-Agent, and cache.
+Each source is one file in `src/sources/` exporting a `registerX(server)` that calls `server.registerTool(...)`. Register it in `src/server.ts` (which wraps `server.registerTool` to apply read-only MCP `ToolAnnotations` automatically). Use `getJSON()` from `src/lib/http.ts` so you inherit the timeout, User-Agent, and cache.
 
 Rules of the road:
 
-1. **Public data only.** Nothing that needs a Purdue login, and nothing about a specific individual.
-2. **Verify the endpoint is live** before shipping it — `npm run smoke` hits every real upstream and is the test suite.
+1. **Read-only tools only.** Never register a write/mutation endpoint (even when authenticated via Entra SSO).
+2. **Add unit tests** under `tests/*.test.mjs` and verify live endpoints before shipping — `npm test` runs the offline unit/exam suite, and `npm run smoke` hits live upstreams end-to-end.
 3. **Be a polite client.** Sensible cache TTL, no tight polling.
 
 ```bash
 npm run build
+npm test        # TypeScript build + exam & unit test suites
 npm run smoke   # live end-to-end check of all tools
 ```
 

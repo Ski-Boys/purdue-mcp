@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { getJSON } from "../lib/http.js";
-import { campusNowLabel, campusToday, isDateString, prettyStamp, prettyTime } from "../lib/time.js";
+import { campusNowLabel, campusToday, parseCampusDate, prettyStamp, prettyTime } from "../lib/time.js";
 import { text, type ToolResult } from "../lib/result.js";
 import { BUILDINGS, type Building } from "../data/buildings.js";
 
@@ -166,6 +166,31 @@ export function resolvePlace(query: string): (Building & { code: string }) | nul
   return partial ? { code: partial[0], ...partial[1] } : null;
 }
 
+/** Validate optional YYYY-MM-DD dining date or default to campus today. */
+export function resolveDiningDate(date?: string): string | null {
+  if (date === undefined) return campusToday();
+  return parseCampusDate(date);
+}
+
+/** Validate dining_nearby coordinate pair: either both finite numbers or neither. */
+export function validateCoordPair(
+  lat: number | undefined,
+  lon: number | undefined,
+): { ok: true; hasCoords: boolean } | { ok: false; error: string } {
+  const hasLat = lat !== undefined;
+  const hasLon = lon !== undefined;
+  if (hasLat !== hasLon) {
+    return {
+      ok: false,
+      error: "Provide both lat and lon together, or omit both and pass a building name/code in place.",
+    };
+  }
+  if (hasLat && (!Number.isFinite(lat) || !Number.isFinite(lon))) {
+    return { ok: false, error: "lat and lon must be finite numbers." };
+  }
+  return { ok: true, hasCoords: hasLat };
+}
+
 export function registerDining(server: McpServer) {
   server.registerTool(
     "dining_locations",
@@ -223,11 +248,14 @@ export function registerDining(server: McpServer) {
       },
     },
     async ({ place, lat, lon, open_now, payment, limit }): Promise<ToolResult> => {
+      const coords = validateCoordPair(lat, lon);
+      if (!coords.ok) return text(coords.error, true);
+
       let originLat = lat;
       let originLon = lon;
       let originLabel = "your location";
-      if (typeof originLat !== "number" || typeof originLon !== "number") {
-        if (!place) return text("Give me a building (e.g. 'PMU') or a lat/lon.");
+      if (!coords.hasCoords) {
+        if (!place) return text("Give me a building (e.g. 'PMU') or a lat/lon.", true);
         const hit = resolvePlace(place);
         if (!hit) {
           return text(
@@ -310,7 +338,8 @@ export function registerDining(server: McpServer) {
       vegan_only,
       exclude_allergens,
     }): Promise<ToolResult> => {
-      const day = date && isDateString(date) ? date : campusToday();
+      const day = resolveDiningDate(date);
+      if (!day) return text(`Invalid date "${date}". Use YYYY-MM-DD (a real calendar date).`, true);
       const all = await locations();
       const loc = matchLocation(all, location);
       if (!loc)
@@ -376,7 +405,8 @@ export function registerDining(server: McpServer) {
       },
     },
     async ({ query, date, meal, include_retail }): Promise<ToolResult> => {
-      const day = date && isDateString(date) ? date : campusToday();
+      const day = resolveDiningDate(date);
+      if (!day) return text(`Invalid date "${date}". Use YYYY-MM-DD (a real calendar date).`, true);
       const q = query.trim().toLowerCase();
       const all = await locations();
       const targets = include_retail ? all : all.filter((l) => l.Type === "Dining Courts");

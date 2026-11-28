@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { getJSON } from "../lib/http.js";
-import { campusNowLabel, prettyStamp } from "../lib/time.js";
+import { CAMPUS_TZ, campusNowLabel, prettyStamp } from "../lib/time.js";
 import { text, type ToolResult } from "../lib/result.js";
 
 // Purdue RecWell's live occupancy counters (Connect2 / GoBoard). The account key
@@ -17,6 +17,29 @@ type Count = {
   IsClosed: boolean;
   LastUpdatedDateAndTime: string;
 };
+
+/** Resolve the America/Indiana/Indianapolis UTC offset ("-05:00" EST or "-04:00" EDT) for a timestamp. */
+export function resolveCampusOffset(localStamp: string): string {
+  const datePart = /^(\d{4}-\d{2}-\d{2})/.exec(localStamp.trim())?.[1];
+  const probe = datePart ? new Date(`${datePart}T12:00:00Z`) : new Date();
+  const ref = Number.isNaN(probe.getTime()) ? new Date() : probe;
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: CAMPUS_TZ,
+    timeZoneName: "longOffset",
+  }).formatToParts(ref);
+  const name = parts.find((p) => p.type === "timeZoneName")?.value ?? "GMT-05:00";
+  const offset = name.replace("GMT", "");
+  return /^[+-]\d{2}:\d{2}$/.test(offset) ? offset : "-05:00";
+}
+
+/** Normalize a RecWell GoBoard timestamp (which omits TZ offset) to an ISO string with campus EST/EDT offset. */
+export function normalizeRecwellStamp(stamp: string | null | undefined): string | null {
+  if (!stamp) return null;
+  const trimmed = stamp.trim();
+  if (!trimmed) return null;
+  if (/([zZ]|[+-]\d{2}:?\d{2})$/.test(trimmed)) return trimmed;
+  return `${trimmed}${resolveCampusOffset(trimmed)}`;
+}
 
 function pct(c: Count): number {
   return c.TotalCapacity > 0 ? Math.round((c.LastCount / c.TotalCapacity) * 100) : 0;
@@ -78,7 +101,7 @@ export function registerRecreation(server: McpServer) {
         .pop();
       return text(
         `Purdue RecWell live occupancy — ${campusNowLabel()}\n` +
-          `(last counter update ${prettyStamp(newest ? `${newest}-04:00` : null)})\n\n${lines.join("\n")}`,
+          `(last counter update ${prettyStamp(normalizeRecwellStamp(newest))})\n\n${lines.join("\n")}`,
       );
     },
   );
