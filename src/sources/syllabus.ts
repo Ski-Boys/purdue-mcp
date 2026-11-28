@@ -6,6 +6,10 @@ import { getServiceSession } from "../lib/entra-store.js";
 import { stripHtml } from "../lib/http.js";
 import { text, type ToolResult } from "../lib/result.js";
 import { padCourseNumber, runWithEntraHandling } from "./banner.js";
+import {
+  formatCourseInsightsCompact,
+  searchCourseInsightsForCourse,
+} from "./course-insights.js";
 
 const BASE = "https://purdue.simplesyllabus.com";
 
@@ -739,7 +743,7 @@ export function registerSyllabus(server: McpServer) {
     {
       title: "Look up a Purdue course syllabus",
       description:
-        "Strictly read-only lookup of Purdue Simple Syllabus entries by subject and course number, filtered by campus (wl = West Lafayette (default), fw = Fort Wayne, nw = Northwest, all = every campus), with optional term or instructor filter. Returns course section, term, instructor, available syllabus sections, and a direct URL. Purdue's CloudFront WAF rejects automated clients without a browser-like User-Agent for full-document endpoints (HTTP 403 'Request blocked'); the tool reports the block and the direct URL instead of fetching the full body and never spoofs a browser identity or bypasses Purdue's access controls. Source: Purdue Simple Syllabus.",
+        "Strictly read-only lookup of Purdue Simple Syllabus and Purdue Course Insights archived syllabi by subject and course number, filtered by campus (wl = West Lafayette (default), fw = Fort Wayne, nw = Northwest, all = every campus), with optional term or instructor filter. Returns course section, term, instructor, available syllabus sections, direct URLs, and downloadable Course Insights PDF/DOCX IDs (readable via course_insights_read). Purdue's CloudFront WAF rejects automated clients on Simple Syllabus full-document endpoints; the tool reports the block and URL alongside any matching Course Insights uploads. Sources: Purdue Simple Syllabus + Purdue Course Insights.",
       inputSchema: {
         subject: z.string().describe("Subject abbreviation, e.g. 'CS', 'MA', 'ECE'."),
         number: z.string().describe("Course number, e.g. '18000' or '180'."),
@@ -785,31 +789,48 @@ export function registerSyllabus(server: McpServer) {
           instructor,
         });
 
+        let insightsBlock = "";
+        if (campusInput === "wl" || campusInput === "all") {
+          try {
+            const ci = await searchCourseInsightsForCourse(subj, padded, {
+              campus: "PWL",
+              term,
+              instructor,
+            });
+            if (ci.docs.length) {
+              insightsBlock = `Course Insights Archive (downloadable syllabi by instructor, ${ci.docs.length} match${ci.docs.length === 1 ? "" : "es"}):\n${formatCourseInsightsCompact(ci, 5)}`;
+            }
+          } catch {
+            // Keep Simple Syllabus operational if Course Insights is unavailable.
+          }
+        }
+
         if (!matches.length) {
           let miss = describeSyllabusMiss(search, subj, padded, campusInput, term, instructor);
           if (!search.items.length) {
             const landscape = await fetchSyllabusTerms();
             if (landscape) miss = `${miss}\n\n${landscape}`;
           }
-          return text(miss);
+          return text(insightsBlock ? `${insightsBlock}\n\n${miss}` : miss);
         }
 
         const primary = await fetchSyllabusDetail(matches[0]);
         const formatted = formatSyllabus(primary);
         const distribution = describeSearch(search, label, matches.length);
 
-        if (matches.length === 1) {
-          return text(`${formatted}\n\n${distribution}`);
+        const sections = [formatted, distribution];
+        if (matches.length > 1) {
+          const others = matches
+            .slice(1, 5)
+            .map(
+              (m) =>
+                `- ${[m.courseCode, m.title, m.term, m.instructor].filter(Boolean).join(" · ")}${m.url ? ` (${m.url})` : ""}`,
+            )
+            .join("\n");
+          sections.push(`Other matching syllabi (${matches.length - 1} more):\n${others}`);
         }
-
-        const others = matches
-          .slice(1, 5)
-          .map(
-            (m) =>
-              `- ${[m.courseCode, m.title, m.term, m.instructor].filter(Boolean).join(" · ")}${m.url ? ` (${m.url})` : ""}`,
-          )
-          .join("\n");
-        return text(`${formatted}\n\n${distribution}\n\nOther matching syllabi (${matches.length - 1} more):\n${others}`);
+        if (insightsBlock) sections.push(insightsBlock);
+        return text(sections.join("\n\n"));
       }),
   );
 }

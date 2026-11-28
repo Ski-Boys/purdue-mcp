@@ -252,7 +252,7 @@ export class TelemetryClient {
           resource: { attributes: resourceAttributes },
           scopeSpans: [
             {
-              scope: { name: "purdue-mcp.telemetry", version: "0.12.0" },
+              scope: { name: "purdue-mcp.telemetry", version: "0.13.0" },
               spans: encodedSpans,
             },
           ],

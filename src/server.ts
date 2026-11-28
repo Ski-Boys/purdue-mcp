@@ -15,6 +15,7 @@ import { registerTransit } from "./sources/transit.js";
 import { registerBanner } from "./sources/banner.js";
 import { registerCommunity } from "./sources/community.js";
 import { registerSyllabus } from "./sources/syllabus.js";
+import { registerCourseInsights } from "./sources/course-insights.js";
 import { registerItStatus } from "./sources/itstatus.js";
 import { registerSpaces } from "./sources/spaces.js";
 import { registerGrades } from "./sources/grades.js";
@@ -51,7 +52,7 @@ export const INSTRUCTIONS = [
   "  Read-only: unitime_sessions, my_course_requests, my_advisor_recommendations, my_unitime_schedule, my_unitime_preferences, plan_schedule.",
   "  Two-phase writes (requires PURDUE_MCP_ALLOW_WRITES=true and single-use confirm_token from preview_*):",
   "  preview_course_requests -> apply_course_requests, preview_schedule_change -> apply_schedule_change (add_course or atomic swap_section only).",
-  "Syllabi (Simple Syllabus, strictly read-only, Entra SSO authenticated): course_syllabus.",
+  "Syllabi (Simple Syllabus & Course Insights archive, strictly read-only): course_syllabus, course_insights_search, course_insights_read.",
   "Campus life: search_events (official university calendar), purdue_news.",
   "Huddle (student-posted flyers -- callouts, free food, tryouts the calendars miss): huddle_events.",
   "BoilerLink (student orgs and their events): search_student_orgs, student_org_profile,",
@@ -81,7 +82,7 @@ export const INSTRUCTIONS = [
 /** One fully-registered server. Callers own the transport. */
 export function createServer(): McpServer {
   const server = new McpServer(
-    { name: "purdue-mcp", version: "0.12.0" },
+    { name: "purdue-mcp", version: "0.13.0" },
     { instructions: INSTRUCTIONS },
   );
 
@@ -134,6 +135,7 @@ export function createServer(): McpServer {
   registerBanner(server);
   registerCommunity(server);
   registerSyllabus(server);
+  registerCourseInsights(server);
   registerItStatus(server);
   registerSpaces(server);
   registerGrades(server);

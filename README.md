@@ -2,7 +2,7 @@
 
 One MCP server for **Purdue University (West Lafayette) data** — dining menus, live gym and library occupancy, the course catalog, historical grade distributions, Banner 9 live seats and personal schedules, Simple Syllabus, CityBus real-time GPS & ETAs, campus closures/parking/accessibility, IT status, campus events, student orgs, library hours & workshops, athletics rosters & schedules, news, and weather. Point any MCP client (Claude Code, Claude Desktop, Cursor, …) at it and ask "what's for dinner at Wiley", "how busy is WALC", or "when's the next bus from the PMU".
 
-**68 tools across 24 sources.**
+**70 tools across 25 sources.**
 
 Most tools read public, unauthenticated Purdue data. For Banner 9, UniTime Scheduling, and Simple Syllabus, optional **Microsoft Entra SSO** authentication (`purdue-mcp-auth` or `PURDUE_ENTRA_*`) is supported. All read tools are strictly read-only; UniTime writes are disabled by default (`PURDUE_MCP_ALLOW_WRITES=true`), never perform standalone drops, and require a two-phase `preview_*` → `apply_*` single-use confirmation token. Brightspace LMS coursework stays out of scope (use [`RohanMuppa/brightspace-mcp-server`](https://github.com/RohanMuppa/brightspace-mcp-server) for Brightspace).
 
@@ -109,7 +109,7 @@ Sessions are encrypted at rest with AES-256-GCM in `~/.cache/purdue-mcp/entra-se
 
 ### Browser Backend & HTTP Stack (CloakBrowser)
 
-Every outbound Purdue / upstream HTTP request across all 24 sources (`browserFetch`) and browser-backed flows (`purdue-mcp-huddle`, `purdue-mcp-auth`, UniTime) run through [CloakBrowser](https://cloakbrowser.dev) stealth Chromium (`playwright-core`) and resolve in this order:
+Every outbound Purdue / upstream HTTP request across all 25 sources (`browserFetch`) and browser-backed flows (`purdue-mcp-huddle`, `purdue-mcp-auth`, UniTime) run through [CloakBrowser](https://cloakbrowser.dev) stealth Chromium (`playwright-core`) and resolve in this order:
 
 | Variable | Purpose |
 | --- | --- |
@@ -151,7 +151,9 @@ Every outbound Purdue / upstream HTTP request across all 24 sources (`browserFet
 | `apply_course_requests` | Guarded write: submits a `preview_course_requests` plan (requires `PURDUE_MCP_ALLOW_WRITES=true` + anti-drift/zero-drop checks) |
 | `preview_schedule_change` | Dry-run preview for Scheduling Assistant `add_course` or atomic `swap_section` with live seat/conflict/restriction checks (no standalone drop) |
 | `apply_schedule_change` | Guarded write: executes a `preview_schedule_change` plan (requires `PURDUE_MCP_ALLOW_WRITES=true`, anti-drift, zero-drop rollback) |
-| `course_syllabus` | Strictly read-only Simple Syllabus lookup by course (instructor, description, grading policy, textbooks, schedule, URL) |
+| `course_syllabus` | Strictly read-only Simple Syllabus & Course Insights archive lookup by course (instructor, description, grading policy, textbooks, schedule, URLs, and Course Insights doc IDs) |
+| `course_insights_search` | Search Purdue Course Insights (`sswis.mypurdue.purdue.edu/CourseInsights/`) by course or instructor for archived PDF/DOCX syllabi and course pages |
+| `course_insights_read` | Download and extract readable text (grading weights, exams, textbooks, attendance) from a Course Insights PDF, DOCX, or page by `doc_id` |
 
 ### Academics & Grades — Purdue.io & BoilerGrades
 
@@ -263,6 +265,7 @@ Dates default to **today in the campus timezone** (`America/Indiana/Indianapolis
 | Purdue Dining (HFS) | `api.hfs.purdue.edu/menus/v2` | Official, public, unauthenticated |
 | Purdue Banner 9 | `wl.mypurdue.purdue.edu/StudentRegistrationSsb` | Live seats, waitlist, prereqs, and strictly read-only personal schedule/status. Entra SSO authenticated (`purdue-mcp-auth`). |
 | Purdue Simple Syllabus | `purdue.simplesyllabus.com` | Strictly read-only course syllabi. Entra SSO authenticated (`purdue-mcp-auth`). |
+| Purdue Course Insights | `sswis.mypurdue.purdue.edu/CourseInsights` | Publicly searchable syllabus archive (PDF/DOCX/web pages; older terms require login). |
 | Purdue.io | `api.purdue.io/odata` | Community-run open-source catalog mirror ([Purdue-io/PurdueApi](https://github.com/Purdue-io/PurdueApi)) |
 | BoilerGrades | `boilergrades.com/api` | Historical Purdue grade distributions (Summer 2016–Spring 2026) |
 | BoilerClasses | `boilerclasses.com/api` | Course catalog search, GenEd/GPA filtering, vector semantic search, instructor trends |
