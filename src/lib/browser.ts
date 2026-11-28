@@ -18,7 +18,8 @@ const PLACEHOLDER_RE =
 
 const FETCH_SHELL_PATH = "/__purdue_mcp_fetch_shell__";
 const SHARED_IDLE_MS = 5 * 60 * 1000;
-const MAX_CONCURRENT_FETCH_PAGES = 6;
+// Cap to 1 concurrent page so shared remote CDP (--pids-limit=256) never hits fork exhaustion.
+const MAX_CONCURRENT_FETCH_PAGES = 1;
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 
 const FORBIDDEN_FETCH_HEADERS = new Set([
@@ -441,6 +442,29 @@ function serializeRequestBody(body: BodyInit | null | undefined): string | undef
   return String(body);
 }
 
+async function createBoundedFetchPage(context: BrowserContext, timeoutMs = 15_000): Promise<Page> {
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const pagePromise = context.newPage();
+  void pagePromise.then(
+    (page) => {
+      if (timedOut) void page.close().catch(() => {});
+    },
+    () => {},
+  );
+  return Promise.race([
+    pagePromise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        reject(new Error("Browser fetch newPage timed out"));
+      }, timeoutMs);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 async function runFetchHopOnPage(
   context: BrowserContext,
   targetUrl: string,
@@ -458,7 +482,7 @@ async function runFetchHopOnPage(
   finalUrl: string;
   crossOriginRedirect?: string;
 }> {
-  const page = await context.newPage();
+  const page = await createBoundedFetchPage(context);
   const shellUrl = buildFetchShellUrl(targetUrl);
   const setCookies: string[] = [];
 
@@ -682,7 +706,11 @@ export async function browserFetchWithMeta(
     } catch (err) {
       if (err instanceof NoBrowserError) throw err;
       const msg = err instanceof Error ? err.message : String(err);
-      if (/Target page, context or browser has been closed|browser has crashed|disconnected/i.test(msg)) {
+      if (
+        /Target page, context or browser has been closed|Target closed|browser has crashed|disconnected|newPage timed out|ECONNRESET|ECONNREFUSED/i.test(
+          msg,
+        )
+      ) {
         await closeSharedHttpBrowser();
         return browserFetchOnce(url, init);
       }
