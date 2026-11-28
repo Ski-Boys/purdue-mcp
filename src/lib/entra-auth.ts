@@ -83,6 +83,7 @@ const METHOD_SWITCH_SETTLE_MS = 500;
 const MIN_CODE_LIFETIME_S = 5;
 const MAX_MFA_CODE_ATTEMPTS = 3;
 const AUTOMATIC_FALLBACK_MS = 30_000;
+const HEADLESS_AUTH_WINDOW_MS = 45_000;
 const MFA_APPROVAL_WINDOW_MS = 5 * 60 * 1000;
 const DEFAULT_FETCH_TIMEOUT_MS = 25_000;
 const MAX_REDIRECTS = 5;
@@ -946,7 +947,7 @@ async function performInteractiveOrHeadlessLogin(
     storeOpts?: EntraStoreOptions;
   },
 ): Promise<EntraSession> {
-  const say = opts.onStatus ?? (() => {});
+  const say = opts.onStatus ?? ((msg: string) => console.error(msg));
   const { profileDir } = getStorePaths(opts.storeOpts);
   const expectedEmail = envCfg.username ? signInName(envCfg.username) : undefined;
   const session = await openBrowserSession({
@@ -1001,7 +1002,7 @@ async function performInteractiveOrHeadlessLogin(
 
     // Phase 2: bounded handleMFA polling loop (2s rhythm, matching purdue-sso.ts).
     const mfaStartedAt = Date.now();
-    const deadline = mfaStartedAt + MFA_APPROVAL_WINDOW_MS;
+    const deadline = mfaStartedAt + (envCfg.headless ? HEADLESS_AUTH_WINDOW_MS : MFA_APPROVAL_WINDOW_MS);
     const methodClicked = new Set<string>();
     const rememberedFlag = { done: false };
     let passwordSwitches = 0;
@@ -1222,8 +1223,9 @@ async function performInteractiveOrHeadlessLogin(
       `Timed out waiting for ${config.service} authentication to complete.${lastPageNote}`,
     );
   } finally {
-    await page?.close().catch(() => {});
-    await session.close().catch(() => {});
+    const closeTimeout = () => new Promise<void>((resolve) => setTimeout(resolve, 5_000));
+    await Promise.race([page?.close().catch(() => {}), closeTimeout()]);
+    await Promise.race([session.close().catch(() => {}), closeTimeout()]);
   }
 }
 

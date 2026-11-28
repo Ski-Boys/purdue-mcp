@@ -232,12 +232,13 @@ async function launchSystemChrome(
     executablePath,
     headless: opts.headless ?? true,
     timeout: 30_000,
+    protocolTimeout: 20_000,
     ...(opts.userDataDir ? { userDataDir: opts.userDataDir } : {}),
     args: [
       "--disable-blink-features=AutomationControlled",
       "--disable-gpu",
       "--disable-dev-shm-usage",
-      ...(isRootUid() ? ["--no-sandbox"] : []),
+      ...(isRootUid() ? ["--no-sandbox", "--disable-setuid-sandbox"] : []),
     ],
   });
   return {
@@ -245,7 +246,15 @@ async function launchSystemChrome(
     engine: "system-chrome",
     executablePath,
     close: async () => {
-      await browser.close();
+      await Promise.race([
+        browser.close().catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 5_000)),
+      ]);
+      try {
+        browser.process()?.kill("SIGKILL");
+      } catch {
+        // Ignore cleanup kill errors if process already exited.
+      }
     },
   };
 }
