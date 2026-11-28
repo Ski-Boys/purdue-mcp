@@ -102,6 +102,9 @@ const FIELD_TIMEOUT_MS = 30_000;
 const FIELD_POLL_MS = 250;
 const NUMBER_MATCH_POLL_MS = 2_000;
 const METHOD_SWITCH_SETTLE_MS = 500;
+const CODE_FORM_WAIT_MS = 4_000;
+const MAX_CODE_METHOD_CLICKS = 3;
+const MAX_OTHER_METHOD_CLICKS = 2;
 const MIN_CODE_LIFETIME_S = 5;
 const MAX_MFA_CODE_ATTEMPTS = 3;
 const AUTOMATIC_FALLBACK_MS = 30_000;
@@ -941,38 +944,105 @@ async function enterCredentials(
   return false;
 }
 
+export type MfaMethodStep = "code" | "other";
+
+export interface MfaMethodSelectionState {
+  codeClicks: number;
+  otherClicks: number;
+}
+
+/**
+ * Choose the next MFA method-switch control to click when the TOTP input is not visible.
+ * Once `"code"` has been clicked, never fall through to `"other"` (which aborts or leaves
+ * the verification-code flow); only retry `"code"` up to `maxCodeClicks` if still offered.
+ */
+export function chooseMfaMethodStep(
+  visible: { hasCodeOption: boolean; hasOtherOption: boolean },
+  state: Readonly<MfaMethodSelectionState>,
+  limits: { maxCodeClicks?: number; maxOtherClicks?: number } = {},
+): MfaMethodStep | null {
+  const maxCodeClicks = limits.maxCodeClicks ?? MAX_CODE_METHOD_CLICKS;
+  const maxOtherClicks = limits.maxOtherClicks ?? MAX_OTHER_METHOD_CLICKS;
+  if (visible.hasCodeOption) {
+    return state.codeClicks < maxCodeClicks ? "code" : null;
+  }
+  if (state.codeClicks > 0) {
+    return null;
+  }
+  if (visible.hasOtherOption && state.otherClicks < maxOtherClicks) {
+    return "other";
+  }
+  return null;
+}
+
+async function findCodeMethodControl(page: Page): Promise<ElementHandle<HTMLElement> | null> {
+  return (
+    (await findVisibleHandle(page, ['[data-value="PhoneAppOTP"]'])) ??
+    (await findVisibleControlByText(page, CODE_METHOD_STEPS[0]![1]))
+  );
+}
+
+async function findOtherMethodControl(page: Page): Promise<ElementHandle<HTMLElement> | null> {
+  return (
+    (await findVisibleHandle(page, ["#signInAnotherWay"])) ??
+    (await findVisibleControlByText(page, CODE_METHOD_STEPS[1]![1]))
+  );
+}
+
 async function selectCodeMethod(
   page: Page,
-  methodClicked: Set<string>,
+  state: MfaMethodSelectionState,
   expectedEmail: string | undefined,
   say: (msg: string) => void,
 ): Promise<"codeForm" | "clicked" | "noSwitch"> {
   if (await anyVisible(page, MFA_CODE_SELECTORS)) return "codeForm";
   await assertExpectedMicrosoftAccount(page, expectedEmail);
 
-  for (const [step, label] of CODE_METHOD_STEPS) {
-    if (methodClicked.has(step)) continue;
-    let control: ElementHandle<HTMLElement> | null = null;
+  let codeControl: ElementHandle<HTMLElement> | null = null;
+  let otherControl: ElementHandle<HTMLElement> | null = null;
+  try {
+    codeControl = await findCodeMethodControl(page);
+    otherControl = !codeControl && state.codeClicks === 0 ? await findOtherMethodControl(page) : null;
+    const step = chooseMfaMethodStep(
+      { hasCodeOption: Boolean(codeControl), hasOtherOption: Boolean(otherControl) },
+      state,
+    );
+    if (!step) return "noSwitch";
+
     if (step === "code") {
-      control =
-        (await findVisibleHandle(page, ['[data-value="PhoneAppOTP"]'])) ??
-        (await findVisibleControlByText(page, label));
-    } else {
-      control =
-        (await findVisibleHandle(page, ["#signInAnotherWay"])) ??
-        (await findVisibleControlByText(page, label));
-    }
-    if (!control) continue;
-    try {
-      methodClicked.add(step);
-      say(`entra: selecting MFA option (${step})`);
-      await control.click().catch(() => {});
+      state.codeClicks += 1;
+      say(
+        state.codeClicks > 1
+          ? `entra: selecting MFA option (code, attempt ${state.codeClicks})`
+          : "entra: selecting MFA option (code)",
+      );
+      await codeControl!.click().catch(() => {});
+      const waitDeadline = Date.now() + CODE_FORM_WAIT_MS;
+      while (Date.now() < waitDeadline) {
+        if (await anyVisible(page, MFA_CODE_SELECTORS)) return "codeForm";
+        await sleep(FIELD_POLL_MS);
+      }
       return "clicked";
-    } finally {
-      await control.dispose().catch(() => {});
     }
+
+    state.otherClicks += 1;
+    say("entra: selecting MFA option (other)");
+    await otherControl!.click().catch(() => {});
+    const waitDeadline = Date.now() + CODE_FORM_WAIT_MS;
+    while (Date.now() < waitDeadline) {
+      if (await anyVisible(page, MFA_CODE_SELECTORS)) return "codeForm";
+      const readyCode = await findCodeMethodControl(page);
+      if (readyCode) {
+        await readyCode.dispose().catch(() => {});
+        return "clicked";
+      }
+      await sleep(FIELD_POLL_MS);
+    }
+    return "clicked";
+  } finally {
+    await codeControl?.dispose().catch(() => {});
+    await otherControl?.dispose().catch(() => {});
   }
-  return "noSwitch";
 }
 
 async function performInteractiveOrHeadlessLogin(
@@ -1050,7 +1120,7 @@ async function performInteractiveOrHeadlessLogin(
     // Phase 2: bounded handleMFA polling loop (2s rhythm, matching purdue-sso.ts).
     const mfaStartedAt = Date.now();
     const deadline = mfaStartedAt + (envCfg.headless ? HEADLESS_AUTH_WINDOW_MS : MFA_APPROVAL_WINDOW_MS);
-    const methodClicked = new Set<string>();
+    const mfaMethodState: MfaMethodSelectionState = { codeClicks: 0, otherClicks: 0 };
     const rememberedFlag = { done: false };
     let passwordSwitches = 0;
     let mfaCodeAttempts = 0;
@@ -1215,7 +1285,10 @@ async function performInteractiveOrHeadlessLogin(
           await codeInput.dispose().catch(() => {});
         }
       } else if (automatic && mfaCodeAttempts === 0) {
-        const switched = await selectCodeMethod(page, methodClicked, expectedEmail, say);
+        const switched = await selectCodeMethod(page, mfaMethodState, expectedEmail, say);
+        if (switched === "codeForm") {
+          continue;
+        }
         if (switched === "clicked") {
           await sleep(METHOD_SWITCH_SETTLE_MS);
           continue;

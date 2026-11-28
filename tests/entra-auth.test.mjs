@@ -13,6 +13,7 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   buildCookieHeader,
+  chooseMfaMethodStep,
   domainMatches,
   EntraAuthRequiredError,
   extractTrustDomain,
@@ -410,4 +411,56 @@ test("sanitizeUrlForLog strips query/hash/userinfo and isEllucianPortalUrl detec
   assert.equal(signInName("ipang@purdue.edu"), "ipang@purdue.edu");
   assert.equal(extractTrustDomain("Do you trust purdue.edu?"), "purdue.edu");
   assert.equal(extractTrustDomain("Sign in to your account"), null);
+});
+
+test("chooseMfaMethodStep never falls back to other after selecting code", () => {
+  // Verify your identity offers "Use a verification code" and "Other ways to sign in"
+  assert.equal(
+    chooseMfaMethodStep({ hasCodeOption: true, hasOtherOption: true }, { codeClicks: 0, otherClicks: 0 }),
+    "code",
+  );
+
+  // While Enter code is transitioning after clicking "code", never fall back to "other"
+  assert.equal(
+    chooseMfaMethodStep({ hasCodeOption: false, hasOtherOption: true }, { codeClicks: 1, otherClicks: 0 }),
+    null,
+  );
+
+  // If "code" is still offered (e.g. click didn't navigate), retry "code" up to max (3), never "other"
+  assert.equal(
+    chooseMfaMethodStep({ hasCodeOption: true, hasOtherOption: true }, { codeClicks: 1, otherClicks: 0 }),
+    "code",
+  );
+  assert.equal(
+    chooseMfaMethodStep({ hasCodeOption: true, hasOtherOption: true }, { codeClicks: 2, otherClicks: 0 }),
+    "code",
+  );
+  assert.equal(
+    chooseMfaMethodStep({ hasCodeOption: true, hasOtherOption: true }, { codeClicks: 3, otherClicks: 0 }),
+    null,
+  );
+
+  // On Number Match where only "Sign in another way" is visible, allow "other" (up to 2), then "code"
+  assert.equal(
+    chooseMfaMethodStep({ hasCodeOption: false, hasOtherOption: true }, { codeClicks: 0, otherClicks: 0 }),
+    "other",
+  );
+  assert.equal(
+    chooseMfaMethodStep({ hasCodeOption: false, hasOtherOption: true }, { codeClicks: 0, otherClicks: 1 }),
+    "other",
+  );
+  assert.equal(
+    chooseMfaMethodStep({ hasCodeOption: false, hasOtherOption: true }, { codeClicks: 0, otherClicks: 2 }),
+    null,
+  );
+  assert.equal(
+    chooseMfaMethodStep({ hasCodeOption: true, hasOtherOption: true }, { codeClicks: 0, otherClicks: 1 }),
+    "code",
+  );
+
+  // When neither option is visible, wait cleanly
+  assert.equal(
+    chooseMfaMethodStep({ hasCodeOption: false, hasOtherOption: false }, { codeClicks: 0, otherClicks: 0 }),
+    null,
+  );
 });
