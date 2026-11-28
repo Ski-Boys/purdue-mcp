@@ -467,7 +467,7 @@ async function fillHandle(page: Page, handle: ElementHandle<HTMLElement>, value:
     }
   }).catch(() => {});
   await page.keyboard.press("Backspace").catch(() => {});
-  await handle.type(value, { delay: 10 });
+  await page.keyboard.type(value, { delay: 10 });
 }
 
 async function fillWhenReady(
@@ -483,6 +483,8 @@ async function fillWhenReady(
       try {
         await fillHandle(page, handle, value);
         return true;
+      } catch {
+        // Retry if Entra navigated/re-rendered mid-fill.
       } finally {
         await handle.dispose().catch(() => {});
       }
@@ -838,23 +840,25 @@ async function enterCredentials(
   config: EntraServiceConfig,
   envCfg: EntraEnvConfig,
   say: (msg: string) => void,
-): Promise<void> {
-  if (!envCfg.username || !envCfg.password) return;
+): Promise<boolean> {
+  if (!envCfg.username || !envCfg.password) return false;
 
   const expectedEmail = signInName(envCfg.username);
   if (!(await isPasswordOnlyPage(page))) {
     say("entra: submitting username");
     const filledEmail = await fillWhenReady(page, EMAIL_SELECTORS, expectedEmail);
     if (!filledEmail) {
-      return;
+      return false;
     }
 
     if (await hasCoVisiblePassword(page)) {
       say("entra: submitting password");
       if (await fillWhenReady(page, PASSWORD_SELECTORS, envCfg.password, 5_000)) {
         await clickWhenReady(page, SUBMIT_SELECTORS, 5_000);
+        await sleep(1_000);
+        return true;
       }
-      return;
+      return false;
     }
 
     await clickWhenReady(page, SUBMIT_SELECTORS, 10_000);
@@ -864,10 +868,10 @@ async function enterCredentials(
     let clickedUsePassword = false;
     while (Date.now() < waitDeadline) {
       if (config.readyUrlMatch.test(page.url()) && !isEntraHost(page.url())) {
-        return;
+        return false;
       }
       if (config.service === "banner" && isEllucianPortalUrl(page.url())) {
-        return;
+        return false;
       }
       const userErr = await readVisibleText(page, ["#usernameError"]);
       if (userErr) {
@@ -893,10 +897,10 @@ async function enterCredentials(
         break;
       }
       if (!clickedUsePassword && (await anyVisible(page, [PASSWORDLESS_NUMBER_SELECTOR, "#idDiv_RemoteNGC_PollingDescription"]))) {
-        return;
+        return false;
       }
       if (await hasPostCredentialChallenge(page)) {
-        return;
+        return false;
       }
       await sleep(FIELD_POLL_MS);
     }
@@ -906,8 +910,11 @@ async function enterCredentials(
     say("entra: submitting password");
     if (await fillWhenReady(page, PASSWORD_SELECTORS, envCfg.password, 10_000)) {
       await clickWhenReady(page, SUBMIT_SELECTORS, 10_000);
+      await sleep(1_000);
+      return true;
     }
   }
+  return false;
 }
 
 async function selectCodeMethod(
@@ -996,6 +1003,7 @@ async function performInteractiveOrHeadlessLogin(
 
     await handleAccountPickerIfPresent(page, expectedEmail);
 
+    let phase2PasswordSubmitted = false;
     const postCred = await hasPostCredentialChallenge(page);
     const hasKmsiText = Boolean(await readVisibleTextMatching(page, /^stay signed in\?$/i));
     if (
@@ -1006,7 +1014,7 @@ async function performInteractiveOrHeadlessLogin(
       !(config.readyUrlMatch.test(page.url()) && !isEntraHost(page.url()))
     ) {
       try {
-        await enterCredentials(page, config, envCfg, say);
+        phase2PasswordSubmitted = await enterCredentials(page, config, envCfg, say);
       } catch (err) {
         if (err instanceof EntraAuthRequiredError) {
           setMfaCooldown(err.message, opts.storeOpts);
@@ -1021,7 +1029,6 @@ async function performInteractiveOrHeadlessLogin(
     const methodClicked = new Set<string>();
     const rememberedFlag = { done: false };
     let passwordSwitches = 0;
-    let phase2PasswordSubmitted = false;
     let mfaCodeAttempts = 0;
     let awaitingMfaCodeSettle = false;
     let methodSwitchExhausted = false;
