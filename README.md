@@ -2,7 +2,7 @@
 
 One MCP server for **Purdue University (West Lafayette) data** — dining menus, live gym and library occupancy, the course catalog, historical grade distributions, Banner 9 live seats and personal schedules, Simple Syllabus, CityBus real-time GPS & ETAs, campus closures/parking/accessibility, IT status, campus events, student orgs, library hours & workshops, athletics rosters & schedules, news, and weather. Point any MCP client (Claude Code, Claude Desktop, Cursor, …) at it and ask "what's for dinner at Wiley", "how busy is WALC", or "when's the next bus from the PMU".
 
-**53 tools across 19 sources.**
+**58 tools across 21 sources.**
 
 Most tools read public, unauthenticated Purdue data. For Banner 9 registration/schedule tools and Simple Syllabus, optional **Microsoft Entra SSO** authentication (`purdue-mcp-auth` or `PURDUE_ENTRA_*`) is supported and strictly read-only. Brightspace LMS coursework stays out of scope (use [`RohanMuppa/brightspace-mcp-server`](https://github.com/RohanMuppa/brightspace-mcp-server) for Brightspace).
 
@@ -139,6 +139,11 @@ Browser-backed flows (`purdue-mcp-huddle` and `purdue-mcp-auth`) resolve a brows
 | `section_details` | Seats, waitlist, prerequisites, restrictions, and course description for one CRN — "why can't I register for this" |
 | `my_schedule` | Strictly read-only enrolled class schedule, CRNs, credit hours, meeting times, and instructors for a term |
 | `my_registration_status` | Strictly read-only registration eligibility, time tickets, PIN requirement, and holds for a term |
+| `my_student_profile` | Strictly read-only Student Self-Service profile: academic standing, overall GPA, earned/registered hours, time tickets, and holds |
+| `unitime_sessions` | Available UniTime academic sessions, campuses, and modes (Course Requests vs. Scheduling Assistant) |
+| `my_course_requests` | Strictly read-only UniTime Course Request Form (CRF): priority courses, alternatives, substitutes, waitlist flags, and total credits |
+| `my_advisor_recommendations` | Strictly read-only UniTime Advisor Course Recommendations, notes, credit hours, and key dates (PIN redacted by default) |
+| `my_unitime_schedule` | Strictly read-only UniTime Scheduling Assistant class list, CRNs, meeting times, grade modes, and approval status |
 | `course_syllabus` | Strictly read-only Simple Syllabus lookup by course (instructor, description, grading policy, textbooks, schedule, URL) |
 
 ### Academics & Grades — Purdue.io & BoilerGrades

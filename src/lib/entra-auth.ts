@@ -17,13 +17,14 @@ import {
 } from "./entra-store.js";
 import { generateTotp, normalizeTotpEnrollment, secondsUntilFreshCode } from "./totp.js";
 
-export type EntraServiceId = "banner" | "syllabus";
+export type EntraServiceId = "banner" | "syllabus" | "unitime" | "selfservice";
 
 export interface EntraServiceConfig {
   service: EntraServiceId;
   loginUrl: string;
   readyUrlMatch: RegExp;
   cookieDomains: string[];
+  cookiePathPrefix?: string;
 }
 
 export interface EntraSession {
@@ -60,12 +61,27 @@ export const DEFAULT_ENTRA_SERVICES: Record<EntraServiceId, EntraServiceConfig> 
     loginUrl: "https://apps.mypurdue.purdue.edu/StudentRegistrationSsb/ssb/registrationHistory/registrationHistory",
     readyUrlMatch: /apps\.mypurdue\.purdue\.edu\/StudentRegistrationSsb/i,
     cookieDomains: ["apps.mypurdue.purdue.edu", "mypurdue.purdue.edu"],
+    cookiePathPrefix: "/StudentRegistrationSsb",
   },
   syllabus: {
     service: "syllabus",
     loginUrl: "https://purdue.simplesyllabus.com/en-US/syllabus-library",
     readyUrlMatch: /purdue\.simplesyllabus\.com/i,
     cookieDomains: ["purdue.simplesyllabus.com", "simplesyllabus.com"],
+  },
+  unitime: {
+    service: "unitime",
+    loginUrl: "https://timetable.mypurdue.purdue.edu/Timetabling/requests",
+    readyUrlMatch: /timetable\.mypurdue\.purdue\.edu\/Timetabling/i,
+    cookieDomains: ["timetable.mypurdue.purdue.edu", "mypurdue.purdue.edu"],
+    cookiePathPrefix: "/Timetabling",
+  },
+  selfservice: {
+    service: "selfservice",
+    loginUrl: "https://apps.mypurdue.purdue.edu/StudentSelfService/ssb/studentProfile",
+    readyUrlMatch: /apps\.mypurdue\.purdue\.edu\/StudentSelfService/i,
+    cookieDomains: ["apps.mypurdue.purdue.edu", "mypurdue.purdue.edu"],
+    cookiePathPrefix: "/StudentSelfService",
   },
 };
 
@@ -587,11 +603,23 @@ async function collectAllBrowserCookies(page: Page, config: EntraServiceConfig):
   return page.cookies(...urls);
 }
 
-function toStoredCookies(allCookies: Cookie[], cookieDomains: readonly string[]): StoredCookie[] {
+export function pathMatches(cookiePath: string, pathPrefix?: string): boolean {
+  if (!pathPrefix) return true;
+  const normCookie = (cookiePath || "/").replace(/\/+$/, "") || "/";
+  const normPrefix = pathPrefix.replace(/\/+$/, "") || "/";
+  return normCookie === "/" || normCookie === normPrefix || normCookie.startsWith(`${normPrefix}/`);
+}
+
+export function toStoredCookies(
+  allCookies: ReadonlyArray<{ name: string; value: string; domain: string; path: string; expires?: number }>,
+  cookieDomains: readonly string[],
+  cookiePathPrefix?: string,
+): StoredCookie[] {
   const seen = new Set<string>();
   const out: StoredCookie[] = [];
   for (const c of allCookies) {
     if (!domainMatches(c.domain, cookieDomains)) continue;
+    if (!pathMatches(c.path, cookiePathPrefix)) continue;
     const key = `${c.name}\0${c.domain}\0${c.path}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -622,7 +650,7 @@ async function tryFinishServiceSession(
     return null;
   }
   const allCookies = await collectAllBrowserCookies(page, config);
-  const serviceCookies = toStoredCookies(allCookies, config.cookieDomains);
+  const serviceCookies = toStoredCookies(allCookies, config.cookieDomains, config.cookiePathPrefix);
   const cookieHeader = buildCookieHeader(serviceCookies);
   if (serviceCookies.length === 0 || !cookieHeader) return null;
 

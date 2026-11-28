@@ -15,7 +15,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 
-export type StoredServiceId = "banner" | "syllabus";
+export type StoredServiceId = "banner" | "syllabus" | "unitime" | "selfservice";
 
 export interface StoredCookie {
   name: string;

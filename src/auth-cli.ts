@@ -19,8 +19,8 @@ function usage(): string {
     "",
     "Usage:",
     "  purdue-mcp-auth status [--json]",
-    "  purdue-mcp-auth login [--service banner|syllabus|all] [--headed]",
-    "  purdue-mcp-auth logout [--service banner|syllabus]",
+    "  purdue-mcp-auth login [--service banner|syllabus|unitime|selfservice|all] [--headed]",
+    "  purdue-mcp-auth logout [--service banner|syllabus|unitime|selfservice]",
     "  purdue-mcp-auth --help",
     "",
     "Environment variables:",
@@ -45,10 +45,12 @@ function getFlagValue(args: string[], name: string): string | undefined {
   return undefined;
 }
 
+const VALID_SERVICES: readonly EntraServiceId[] = ["banner", "syllabus", "unitime", "selfservice"];
+
 function parseServicesArg(raw: string | undefined): EntraServiceId[] {
-  if (!raw || raw === "all") return ["banner", "syllabus"];
-  if (raw === "banner" || raw === "syllabus") return [raw];
-  throw new Error(`Invalid --service "${raw}". Expected banner, syllabus, or all.`);
+  if (!raw || raw === "all") return [...VALID_SERVICES];
+  if ((VALID_SERVICES as readonly string[]).includes(raw)) return [raw as EntraServiceId];
+  throw new Error(`Invalid --service "${raw}". Expected banner, syllabus, unitime, selfservice, or all.`);
 }
 
 async function runStatus(args: string[]): Promise<void> {
@@ -98,8 +100,8 @@ async function runLogin(args: string[]): Promise<void> {
 
 async function runLogout(args: string[]): Promise<void> {
   const rawService = getFlagValue(args, "service");
-  if (rawService !== undefined && rawService !== "banner" && rawService !== "syllabus") {
-    throw new Error(`Invalid --service "${rawService}". Expected banner or syllabus.`);
+  if (rawService !== undefined && !(VALID_SERVICES as readonly string[]).includes(rawService)) {
+    throw new Error(`Invalid --service "${rawService}". Expected banner, syllabus, unitime, or selfservice.`);
   }
   const service = rawService as EntraServiceId | undefined;
   await clearEntraSession(service);
