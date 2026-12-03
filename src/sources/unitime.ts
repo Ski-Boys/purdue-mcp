@@ -82,7 +82,8 @@ export interface ParsedUnitimeSchedule {
 }
 
 const PLACEHOLDER_VALUE_RE =
-  /^(?:Alternative to\b|Course with\b|Substitute request\b|Enter a course\b)/i;
+  /^(?:Alternative to\b|Course with\b|Substitute request\b|Enter a course\b|or a free time\b)/i;
+const CRN_SECTION_RE = /^\d{4,6}-[A-Z0-9]+$/i;
 
 function isRealCourseValue(raw: string | null | undefined): string {
   const s = (raw ?? "").trim();
@@ -185,6 +186,7 @@ export interface RawCourseRequestsDom {
   session: string;
   entries: RawCourseRequestInputEntry[];
   totalCredits?: string;
+  sessionPickerVisible?: boolean;
 }
 
 /** Parse priority rows, alternatives, substitutes, and credit totals from UniTime CRF DOM data. */
@@ -339,36 +341,63 @@ export function parseUnitimeScheduleRows(
   statusMessages: readonly string[] = [],
 ): ParsedUnitimeSchedule {
   const classes: UnitimeScheduleClass[] = [];
+  let lastSubject = "";
+  let lastCourse = "";
+
   for (const cells of rows) {
     const clean = cells.map((c) => c.replace(/\s+/g, " ").trim());
     if (clean.length < 6) continue;
     // Detect whether column 0 is Subject or Lock icon empty cell.
     const subjIdx = /^[A-Z]{2,6}$/.test(clean[0]) ? 0 : /^[A-Z]{2,6}$/.test(clean[1]) ? 1 : -1;
-    if (subjIdx === -1) continue;
-    const course = clean[subjIdx + 1] ?? "";
-    if (!/^\d{3,5}/.test(course)) continue;
 
-    const daysVal = clean[subjIdx + 5] ?? "";
+    let subject = "";
+    let course = "";
+    let crnIdx = -1;
+
+    if (subjIdx !== -1 && /^\d{3,5}/.test(clean[subjIdx + 1] ?? "")) {
+      subject = clean[subjIdx] ?? "";
+      course = clean[subjIdx + 1] ?? "";
+      crnIdx = subjIdx + 3;
+      lastSubject = subject;
+      lastCourse = course;
+    } else if (lastSubject && lastCourse) {
+      // Linked PSO/Lab/Recitation continuation rows omit Subject/Course (blank or merged via colspan).
+      const candidateIdx = clean.findIndex((c, i) => i >= 1 && i <= 5 && CRN_SECTION_RE.test(c));
+      if (
+        candidateIdx < 1 ||
+        !clean[candidateIdx - 1] ||
+        !clean.slice(0, candidateIdx - 1).every((c) => c === "")
+      ) {
+        continue;
+      }
+      subject = lastSubject;
+      course = lastCourse;
+      crnIdx = candidateIdx;
+    } else {
+      continue;
+    }
+
+    const daysVal = clean[crnIdx + 2] ?? "";
     const isArranged = /arrange/i.test(daysVal);
     // UniTime merges Days/Start/End into one cell when "Arrange Hours" is set.
     const offset = isArranged ? -2 : 0;
 
     classes.push({
-      subject: clean[subjIdx] ?? "",
+      subject,
       course,
-      type: clean[subjIdx + 2] ?? "",
-      crnSection: clean[subjIdx + 3] ?? "",
-      avail: clean[subjIdx + 4] ?? "",
+      type: clean[crnIdx - 1] ?? "",
+      crnSection: clean[crnIdx] ?? "",
+      avail: clean[crnIdx + 1] ?? "",
       days: daysVal,
-      start: isArranged ? "" : (clean[subjIdx + 6] ?? ""),
-      end: isArranged ? "" : (clean[subjIdx + 7] ?? ""),
-      dates: clean[subjIdx + 8 + offset] ?? "",
-      room: clean[subjIdx + 9 + offset] ?? "",
-      instructor: clean[subjIdx + 10 + offset] ?? "",
-      requires: clean[subjIdx + 11 + offset] ?? "",
-      note: clean[subjIdx + 12 + offset] ?? "",
-      credit: clean[subjIdx + 13 + offset] ?? "",
-      gradeMode: clean[subjIdx + 14 + offset] ?? "",
+      start: isArranged ? "" : (clean[crnIdx + 3] ?? ""),
+      end: isArranged ? "" : (clean[crnIdx + 4] ?? ""),
+      dates: clean[crnIdx + 5 + offset] ?? "",
+      room: clean[crnIdx + 6 + offset] ?? "",
+      instructor: clean[crnIdx + 7 + offset] ?? "",
+      requires: clean[crnIdx + 8 + offset] ?? "",
+      note: clean[crnIdx + 9 + offset] ?? "",
+      credit: clean[crnIdx + 10 + offset] ?? "",
+      gradeMode: clean[crnIdx + 11 + offset] ?? "",
     });
   }
   return {
@@ -581,13 +610,17 @@ export async function resolveUnitimeTerm(
 
 /** Extract Course Requests DOM entries from an already-opened UniTime `/requests` page. */
 export async function readCourseRequestsFromPage(page: Page): Promise<RawCourseRequestsDom> {
-  // Wait up to 8s for Priority rows to populate if GWT finishes rendering lazily.
+  // Wait up to 8s for Priority rows (or Select Academic Session modal) if GWT renders lazily.
   const waitEnd = Date.now() + 8_000;
   while (Date.now() < waitEnd) {
-    const count = await page
-      .evaluate(() => document.querySelectorAll("input[type=text]").length)
-      .catch(() => 0);
-    if (count >= 4) break;
+    const ready = await page
+      .evaluate(() => {
+        if (document.querySelectorAll("input[type=text]").length >= 4) return true;
+        const bodyText = document.body?.innerText || "";
+        return /Select Academic Session/i.test(bodyText) && !/^Session:/m.test(bodyText);
+      })
+      .catch(() => false);
+    if (ready) break;
     await new Promise((r) => setTimeout(r, 350));
   }
   await new Promise((r) => setTimeout(r, 400));
@@ -599,6 +632,8 @@ export async function readCourseRequestsFromPage(page: Page): Promise<RawCourseR
       .filter(Boolean);
     const sessionLine =
       bodyLines.find((l) => /^Session:/i.test(l))?.replace(/^Session:\s*/i, "") ?? "";
+    const sessionPickerVisible =
+      !sessionLine && bodyLines.some((l) => /Select Academic Session/i.test(l));
     const creditLine = bodyLines
       .find((l) => /^Total Credit:/i.test(l))
       ?.replace(/^Total Credit:\s*/i, "");
@@ -655,7 +690,7 @@ export async function readCourseRequestsFromPage(page: Page): Promise<RawCourseR
       });
     }
 
-    return { session: sessionLine, entries, totalCredits: creditLine };
+    return { session: sessionLine, entries, totalCredits: creditLine, sessionPickerVisible };
   });
 }
 
@@ -691,9 +726,18 @@ export async function readUnitimeScheduleFromPage(page: Page): Promise<RawUnitim
       const cells = [...tr.children]
         .filter((c) => c.tagName === "TD")
         .map((c) => (c.textContent ?? "").replace(/\s+/g, " ").trim());
-      if (cells.length < 7) continue;
+      if (cells.length < 6) continue;
       const sIdx = /^[A-Z]{2,6}$/.test(cells[0]) ? 0 : /^[A-Z]{2,6}$/.test(cells[1]) ? 1 : -1;
       if (sIdx !== -1 && /^\d{3,5}/.test(cells[sIdx + 1] ?? "")) {
+        rows.push(cells);
+        continue;
+      }
+      const crnIdx = cells.findIndex((c, i) => i >= 1 && i <= 5 && /^\d{4,6}-[A-Z0-9]+$/i.test(c));
+      if (
+        crnIdx >= 1 &&
+        Boolean(cells[crnIdx - 1]) &&
+        cells.slice(0, crnIdx - 1).every((c) => c === "")
+      ) {
         rows.push(cells);
       }
     }
@@ -858,6 +902,13 @@ export function registerUnitime(server: McpServer): void {
             `${UNITIME_BASE}/requests?term=${encodeURIComponent(termCode)}`,
             readCourseRequestsFromPage,
           );
+          if (!dom.session && dom.sessionPickerVisible) {
+            return [
+              `UniTime Course Requests — ${termCode} · ${campusNowLabel()}`,
+              "",
+              `Course Requests (CRF) is closed for ${termCode}; this term is now in Scheduling Assistant mode. Use my_unitime_schedule or my_schedule to view your schedule, or unitime_sessions to list active sessions.`,
+            ].join("\n");
+          }
           return formatCourseRequests(parseCourseRequestsData(dom));
         });
         return text(out);
@@ -889,22 +940,66 @@ export function registerUnitime(server: McpServer): void {
         const showPin = Boolean(include_pin);
         const { termCode } = await resolveUnitimeTerm(term, "requests");
         const out = await withUnitimeCache(`advisor:${termCode}:${showPin ? "1" : "0"}`, async () => {
-          const { session, lines } = await openAuthenticatedUnitimePage(
+          const { session, lines, unavailable } = await openAuthenticatedUnitimePage(
             `${UNITIME_BASE}/requests?term=${encodeURIComponent(termCode)}`,
             async (page) => {
-              const sessionLabel = await page.evaluate(
-                () =>
-                  (document.body?.innerText || "")
+              const readSessionState = () =>
+                page.evaluate(() => {
+                  const bodyLines = (document.body?.innerText || "")
                     .split("\n")
-                    .find((l) => /^Session:\s*/i.test(l.trim()))
-                    ?.replace(/^Session:\s*/i, "")
-                    .trim() ?? "",
-              );
+                    .map((l) => l.trim())
+                    .filter(Boolean);
+                  const sessionLabel =
+                    bodyLines
+                      .find((l) => /^Session:\s*/i.test(l))
+                      ?.replace(/^Session:\s*/i, "")
+                      .trim() ?? "";
+                  const sessionPickerVisible =
+                    !sessionLabel && bodyLines.some((l) => /Select Academic Session/i.test(l));
+                  return { sessionLabel, sessionPickerVisible };
+                });
+
+              const waitDeadline = Date.now() + 5_000;
+              let state = await readSessionState();
+              while (Date.now() < waitDeadline && !state.sessionLabel && !state.sessionPickerVisible) {
+                await new Promise((r) => setTimeout(r, 300));
+                state = await readSessionState();
+              }
+
+              // When Course Requests has closed for a term, /requests pops Select Academic Session; switch to /sectioning.
+              if (!state.sessionLabel || state.sessionPickerVisible) {
+                await page.goto(`${UNITIME_BASE}/sectioning?term=${encodeURIComponent(termCode)}`, {
+                  waitUntil: "domcontentloaded",
+                  timeout: 45_000,
+                });
+                const secDeadline = Date.now() + 8_000;
+                while (Date.now() < secDeadline) {
+                  const ready = await page
+                    .evaluate(() =>
+                      /Session:|List of Classes|Time Grid|Advisor(?:\s+Course)?\s+Recommendations/i.test(
+                        document.body?.innerText || "",
+                      ),
+                    )
+                    .catch(() => false);
+                  if (ready) break;
+                  await new Promise((r) => setTimeout(r, 350));
+                }
+                await new Promise((r) => setTimeout(r, 400));
+                state = await readSessionState();
+              }
 
               const clicked = await page.evaluate(() => {
-                const btn = [...document.querySelectorAll("a,button,div[role=button],.gwt-TabBarItem,td")].find(
-                  (e) => /^Advisor Recommendations$/i.test(e.textContent?.trim() || ""),
+                const candidates = [
+                  ...document.querySelectorAll("a,button,div[role=button],.gwt-TabBarItem,td,span"),
+                ].filter((e) =>
+                  /^Advisor(?:\s+Course)?\s+Recommendations$/i.test(e.textContent?.trim() || ""),
                 );
+                const visible = candidates.find(
+                  (e) =>
+                    e instanceof HTMLElement &&
+                    (e.offsetParent !== null || e.getBoundingClientRect().width > 0),
+                );
+                const btn = visible ?? candidates[0];
                 if (btn instanceof HTMLElement) {
                   btn.click();
                   return true;
@@ -912,24 +1007,44 @@ export function registerUnitime(server: McpServer): void {
                 return false;
               });
               if (!clicked) {
-                return { session: sessionLabel, lines: [] as string[] };
+                return { session: state.sessionLabel, lines: [] as string[], unavailable: true };
               }
 
               const deadline = Date.now() + 8_000;
-              let dialogLines: string[] = [];
+              let matchedLines: string[] = [];
               while (Date.now() < deadline) {
-                dialogLines = await page.evaluate(() => {
-                  const dlg = document.querySelector(".unitime-DialogBox, .gwt-DialogBox, .unitime-PopupPanel");
-                  if (!(dlg instanceof HTMLElement)) return [];
-                  return (dlg.innerText || "").split("\n").map((l) => l.trim()).filter(Boolean);
+                matchedLines = await page.evaluate(() => {
+                  const dlgs = [
+                    ...document.querySelectorAll(".unitime-DialogBox, .gwt-DialogBox, .unitime-PopupPanel"),
+                  ];
+                  for (const dlg of dlgs) {
+                    if (!(dlg instanceof HTMLElement)) continue;
+                    const text = dlg.innerText || "";
+                    if (/Select Academic Session/i.test(text)) continue;
+                    const dlgLines = text
+                      .split("\n")
+                      .map((l) => l.trim())
+                      .filter(Boolean);
+                    if (dlgLines.some((l) => /Advisor Course Recommendations|Priority|PIN:/i.test(l))) {
+                      return dlgLines;
+                    }
+                  }
+                  return [] as string[];
                 });
-                if (dialogLines.some((l) => /Advisor Course Recommendations|Priority/i.test(l))) break;
+                if (matchedLines.length > 0) break;
                 await new Promise((r) => setTimeout(r, 350));
               }
 
-              return { session: sessionLabel, lines: dialogLines };
+              return { session: state.sessionLabel, lines: matchedLines, unavailable: false };
             },
           );
+          if (lines.length === 0 && unavailable) {
+            return [
+              `UniTime Advisor Course Recommendations — ${session || termCode} · ${campusNowLabel()}`,
+              "",
+              `Advisor Course Recommendations are not available on Scheduling Assistant for ${session || termCode} (Course Requests is closed).`,
+            ].join("\n");
+          }
           return formatAdvisorRecommendations(
             parseAdvisorRecommendationsLines(lines, showPin, session || termCode),
           );

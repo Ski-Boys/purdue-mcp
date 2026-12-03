@@ -135,6 +135,57 @@ test("unitime: parseUnitimeScheduleRows parses Scheduling Assistant regular & Ar
   assert.deepEqual(parsed.approvalsNote, ["All approval requests have been approved and applied."]);
 });
 
+test("unitime: parseUnitimeScheduleRows inherits subject/course on linked continuation rows and ignores orphans", () => {
+  const parsed = parseUnitimeScheduleRows(
+    [
+      // Orphan continuation row before any primary course must be ignored
+      ["", "", "", "Pso", "99999-P01", "1/10", "M", "9:30a", "10:20a", "01/11 - 05/01", "LWSN B155", "", "", "", "0", "G"],
+      // Primary row with leading lock cell (col 0 = "", col 1 = CS)
+      ["", "CS", "38100", "Lec", "35051-LE2", "0/150", "MWF", "1:30p", "2:20p", "01/11 - 05/01", "WTHR 200", "E. Psomas", "", "", "3", "G"],
+      // Linked continuation row with lock cell (3 blank leading cols before type "Pso")
+      ["", "", "", "Pso", "21852-P06", "5/30", "R", "3:30p", "4:20p", "01/11 - 05/01", "LWSN B134", "TA", "", "", "0", "G"],
+      // Primary row without lock cell (col 0 = CS)
+      ["CS", "34800", "Lec", "13399-LE1", "2/120", "TR", "12:00p", "1:15p", "01/11 - 05/01", "CL50 224", "S. Tindel", "", "", "3", "G"],
+      // Linked continuation row without lock cell (2 blank leading cols)
+      ["", "", "Pso", "30196-P06", "4/30", "R", "10:30a", "11:20a", "01/11 - 05/01", "HAAS G066", "TA", "", "", "0", "G"],
+      // Linked continuation row with merged colspan blank cell (1 blank leading col)
+      ["", "Lab", "12345-L01", "3/24", "Arrange Hours", "01/11 - 05/01", "TBA", "Staff", "", "", "0", "G"],
+    ],
+    "Spring 2027 (PWL)",
+  );
+
+  assert.equal(parsed.classes.length, 5);
+  assert.deepEqual(
+    parsed.classes.map((c) => `${c.subject} ${c.course} ${c.type} ${c.crnSection} ${c.days} ${c.start}-${c.end}`.trim()),
+    [
+      "CS 38100 Lec 35051-LE2 MWF 1:30p-2:20p",
+      "CS 38100 Pso 21852-P06 R 3:30p-4:20p",
+      "CS 34800 Lec 13399-LE1 TR 12:00p-1:15p",
+      "CS 34800 Pso 30196-P06 R 10:30a-11:20a",
+      "CS 34800 Lab 12345-L01 Arrange Hours -",
+    ],
+  );
+  assert.equal(parsed.classes[1].room, "LWSN B134");
+  assert.equal(parsed.classes[3].room, "HAAS G066");
+  assert.equal(parsed.classes[4].dates, "01/11 - 05/01");
+  assert.equal(parsed.classes[4].gradeMode, "G");
+});
+
+test("unitime: parseCourseRequestsData ignores 'or a free time...' empty-CRF placeholder hints", () => {
+  const parsed = parseCourseRequestsData({
+    session: "",
+    sessionPickerVisible: true,
+    entries: [
+      { slotLabel: "1. Priority", value: "" },
+      { slotLabel: "5. Priority", value: "or a free time, e.g., Free MWF 7:30 - 8:30" },
+      { slotLabel: "1. Substitute", value: "or a free time, e.g., Free MWF 7:30 - 8:30" },
+    ],
+  });
+
+  assert.equal(parsed.priorities.length, 0);
+  assert.equal(parsed.substitutes.length, 0);
+});
+
 test("student-profile: extractStudentIdFromHtml, formatStudentProfile objects/PUID redaction, and pathMatches isolation", () => {
   assert.equal(extractStudentIdFromHtml('<script>var studentId = "037400930";</script>'), "037400930");
   assert.equal(extractStudentIdFromHtml("<div>No id here</div>"), null);

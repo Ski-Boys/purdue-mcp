@@ -703,6 +703,9 @@ export function registerUnitimeWrite(server: McpServer): void {
           `${UNITIME_BASE}/requests?term=${encodeURIComponent(termCode)}`,
           async (page) => {
             const crfRaw = await readCourseRequestsFromPage(page);
+            if (!crfRaw.session && crfRaw.sessionPickerVisible) {
+              return { crfClosed: true as const };
+            }
             const parsedCrf = parseCourseRequestsData(crfRaw);
             const globalPrefs = await openAndReadPreferencesDialog(page);
             let courseInspection: CourseFinderInspection | null = null;
@@ -715,9 +718,19 @@ export function registerUnitimeWrite(server: McpServer): void {
               courseInspection = await filterAndInspectCourseFinder(page, slotIdx, targetCourse);
             }
 
-            return { parsedCrf, globalPrefs, courseInspection };
+            return { crfClosed: false as const, parsedCrf, globalPrefs, courseInspection };
           },
         );
+
+        if (result.crfClosed) {
+          return text(
+            [
+              `UniTime Preferences — ${termCode} · ${campusNowLabel()}`,
+              "",
+              `Course Requests (CRF) is closed for ${termCode}; this term is now in Scheduling Assistant mode, so CRF section/professor preferences are unavailable. Use my_unitime_schedule or preview_schedule_change instead.`,
+            ].join("\n"),
+          );
+        }
 
         const out = [
           `UniTime Preferences — ${result.parsedCrf.session || termCode} · ${campusNowLabel()}`,
@@ -860,6 +873,11 @@ export function registerUnitimeWrite(server: McpServer): void {
           `${UNITIME_BASE}/requests?term=${encodeURIComponent(termCode)}`,
           async (page) => {
             const crfRaw = await readCourseRequestsFromPage(page);
+            if (!crfRaw.session && crfRaw.sessionPickerVisible) {
+              throw new Error(
+                `Course Requests (CRF) is closed for ${termCode}; this term is now in Scheduling Assistant mode. Use preview_schedule_change instead.`,
+              );
+            }
             const parsedCrf = parseCourseRequestsData(crfRaw);
             const globalPrefs = await openAndReadPreferencesDialog(page);
 
@@ -1105,6 +1123,11 @@ export function registerUnitimeWrite(server: McpServer): void {
           `${UNITIME_BASE}/requests?term=${encodeURIComponent(plan.termCode)}`,
           async (page) => {
             const crfRaw = await readCourseRequestsFromPage(page);
+            if (!crfRaw.session && crfRaw.sessionPickerVisible) {
+              throw new Error(
+                `Course Requests (CRF) is closed for ${plan.termCode}; this term is now in Scheduling Assistant mode. Use apply_schedule_change instead.`,
+              );
+            }
             const parsedCrf = parseCourseRequestsData(crfRaw);
             const globalPrefs = await openAndReadPreferencesDialog(page);
             const currentHash = hashState({
