@@ -9,6 +9,7 @@ import { browserFetch } from "../lib/browser.js";
 import { getJSON, stripHtml } from "../lib/http.js";
 import { text, type ToolResult } from "../lib/result.js";
 import { campusNowLabel, campusToday, prettyTime } from "../lib/time.js";
+import { fetchStudentProfileData, formatClockHhmm, type StudentProfileInput } from "./student-profile.js";
 
 const BASE = "https://apps.mypurdue.purdue.edu/StudentRegistrationSsb/ssb";
 const PURDUE_IO_TERMS = "https://api.purdue.io/odata/Terms";
@@ -636,6 +637,125 @@ export function formatBannerSchedule(opts: {
   );
 }
 
+function normalizeTicketTime(raw: unknown): string | undefined {
+  const cleaned = cleanBannerHtml(String(raw ?? ""), 20);
+  if (!cleaned) return undefined;
+  return /^\d{4}$/.test(cleaned) ? formatClockHhmm(cleaned) : cleaned;
+}
+
+function readProfileStandingLabel(
+  v: StudentProfileInput["academicStanding"] | StudentProfileInput["standingAsOf"],
+): string | undefined {
+  if (!v) return undefined;
+  if (typeof v === "string") return v.trim() || undefined;
+  if (v.fullDescription) return v.fullDescription.trim() || undefined;
+  const base = v.standingDescription ?? v.description ?? "";
+  if (!base) return undefined;
+  return v.termDescription ? `${base} (${v.termDescription})` : base;
+}
+
+function toNonNegativeNumber(v: unknown): number | undefined {
+  if (v === undefined || v === null || v === "") return undefined;
+  const n = typeof v === "number" ? v : Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
+}
+
+/** Merge Student Self-Service profile data (time tickets, holds, eligibility, hours) into Banner registration status JSON. */
+export function mergeProfileIntoRegistrationStatus(
+  histRaw: Record<string, unknown> | null,
+  profile: StudentProfileInput | null,
+): Record<string, unknown> {
+  const base: Record<string, unknown> = { ...(histRaw ?? {}) };
+  if (!profile) return base;
+
+  const existingStatus =
+    base.studentStatus && typeof base.studentStatus === "object"
+      ? (base.studentStatus as Record<string, unknown>)
+      : {};
+  const existingData =
+    base.data && typeof base.data === "object"
+      ? (base.data as Record<string, unknown>)
+      : {};
+
+  const mergedStatus: Record<string, unknown> = { ...existingStatus };
+
+  const hasTickets =
+    (Array.isArray(existingStatus.timeTickets) && existingStatus.timeTickets.length > 0) ||
+    (Array.isArray(base.timeTickets) && base.timeTickets.length > 0) ||
+    (Array.isArray(existingStatus.registrationTimeTickets) &&
+      existingStatus.registrationTimeTickets.length > 0);
+  if (!hasTickets && profile.timeTickets?.length) {
+    mergedStatus.timeTickets = profile.timeTickets;
+  }
+
+  if (
+    mergedStatus.registrationPermitted === undefined &&
+    base.registrationPermitted === undefined &&
+    profile.regStudentStatus &&
+    typeof profile.regStudentStatus === "object" &&
+    typeof profile.regStudentStatus.allowsRegistration === "boolean"
+  ) {
+    mergedStatus.registrationPermitted = profile.regStudentStatus.allowsRegistration;
+  }
+
+  if (!mergedStatus.academicStanding && !existingData.academicStanding) {
+    const standing =
+      readProfileStandingLabel(profile.academicStanding) ??
+      readProfileStandingLabel(profile.standingAsOf);
+    if (standing) mergedStatus.academicStanding = standing;
+  }
+
+  if (profile.htmlSummary) {
+    if (!mergedStatus.classification && profile.htmlSummary.classification) {
+      mergedStatus.classification = profile.htmlSummary.classification;
+    }
+    if (!mergedStatus.major && profile.htmlSummary.major) {
+      mergedStatus.major = profile.htmlSummary.major;
+    }
+    if (!mergedStatus.program && profile.htmlSummary.college) {
+      mergedStatus.program = profile.htmlSummary.college;
+    }
+  }
+
+  const hasHolds =
+    (Array.isArray(existingStatus.holds) && existingStatus.holds.length > 0) ||
+    (Array.isArray(base.holds) && base.holds.length > 0);
+  if (!hasHolds && typeof profile.holdCount === "number" && profile.holdCount > 0) {
+    mergedStatus.holds = [
+      {
+        description: `${profile.holdCount} active hold(s) on Student Profile${
+          profile.hasHiddenHolds ? " (additional hidden holds may apply)" : ""
+        }`,
+      },
+    ];
+  }
+
+  if (mergedStatus.totalCredit === undefined && existingData.totalCredit === undefined) {
+    const regHours = toNonNegativeNumber(profile.registeredHours);
+    if (regHours !== undefined) mergedStatus.totalCredit = regHours;
+  }
+  if (mergedStatus.minHours === undefined && existingData.minHours === undefined) {
+    const minH = toNonNegativeNumber(profile.minHours);
+    if (minH !== undefined) mergedStatus.minHours = minH;
+  }
+  if (mergedStatus.maxHours === undefined && existingData.maxHours === undefined) {
+    const maxH = toNonNegativeNumber(profile.maxHours);
+    if (maxH !== undefined) mergedStatus.maxHours = maxH;
+  }
+  if (
+    !Array.isArray(mergedStatus.registrations) &&
+    !Array.isArray(existingData.registrations) &&
+    Array.isArray(profile.registeredCourses)
+  ) {
+    mergedStatus.registrations = profile.registeredCourses;
+  }
+
+  return {
+    ...base,
+    studentStatus: mergedStatus,
+  };
+}
+
 export function parseRegistrationStatus(raw: unknown): BannerRegistrationStatus {
   if (typeof raw === "string") {
     return {
@@ -649,13 +769,15 @@ export function parseRegistrationStatus(raw: unknown): BannerRegistrationStatus 
   }
 
   const root = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const dataObj =
+    root.data && typeof root.data === "object"
+      ? (root.data as Record<string, unknown>)
+      : null;
   const inner =
     (root.studentStatus && typeof root.studentStatus === "object"
       ? (root.studentStatus as Record<string, unknown>)
       : null) ??
-    (root.data && typeof root.data === "object"
-      ? (root.data as Record<string, unknown>)
-      : null) ??
+    dataObj ??
     root;
 
   const holdsRaw = asArray(inner.holds ?? root.holds ?? inner.studentHolds);
@@ -673,16 +795,16 @@ export function parseRegistrationStatus(raw: unknown): BannerRegistrationStatus 
     }));
 
   const ticketsRaw = asArray(
-    inner.timeTickets ?? root.timeTickets ?? inner.registrationTimeTickets ?? root.events,
+    inner.timeTickets ?? root.timeTickets ?? inner.registrationTimeTickets,
   );
   const timeTickets: BannerTimeTicket[] = ticketsRaw
     .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === "object"))
     .map((t) => ({
-      description: cleanBannerHtml(String(t.description ?? t.ticketDescription ?? t.title ?? ""), 140) || undefined,
-      startDate: cleanBannerHtml(String(t.startDate ?? t.beginDate ?? ""), 40) || undefined,
-      endDate: cleanBannerHtml(String(t.endDate ?? ""), 40) || undefined,
-      beginTime: cleanBannerHtml(String(t.beginTime ?? t.startTime ?? ""), 20) || undefined,
-      endTime: cleanBannerHtml(String(t.endTime ?? ""), 20) || undefined,
+      description: cleanBannerHtml(String(t.description ?? t.ticketDescription ?? t.text ?? t.title ?? ""), 140) || undefined,
+      startDate: cleanBannerHtml(String(t.startDateDescription ?? t.startDate ?? t.beginDate ?? ""), 40) || undefined,
+      endDate: cleanBannerHtml(String(t.endDateDescription ?? t.endDate ?? ""), 40) || undefined,
+      beginTime: normalizeTicketTime(t.beginTime ?? t.startTime),
+      endTime: normalizeTicketTime(t.endTime),
     }));
 
   const failuresRaw = asArray(
@@ -702,7 +824,11 @@ export function parseRegistrationStatus(raw: unknown): BannerRegistrationStatus 
   const permittedRaw = inner.registrationPermitted ?? inner.eligibleToRegister ?? root.registrationPermitted;
   const pinRaw = inner.pinRequired ?? inner.alternatePinRequired ?? root.pinRequired;
   const numOrNull = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
-  const regs = Array.isArray(inner.registrations) ? inner.registrations : null;
+  const regs = Array.isArray(inner.registrations)
+    ? inner.registrations
+    : Array.isArray(dataObj?.registrations)
+      ? dataObj.registrations
+      : null;
 
   return {
     registrationPermitted: typeof permittedRaw === "boolean" ? permittedRaw : null,
@@ -712,9 +838,9 @@ export function parseRegistrationStatus(raw: unknown): BannerRegistrationStatus 
     academicStanding: cleanBannerHtml(String(inner.academicStanding ?? ""), 100) || undefined,
     program: cleanBannerHtml(String(inner.program ?? inner.programDescription ?? ""), 120) || undefined,
     major: cleanBannerHtml(String(inner.major ?? inner.majorDescription ?? ""), 120) || undefined,
-    totalCredit: numOrNull(inner.totalCredit),
-    minHours: numOrNull(inner.minHours),
-    maxHours: numOrNull(inner.maxHours),
+    totalCredit: numOrNull(inner.totalCredit ?? dataObj?.totalCredit),
+    minHours: numOrNull(inner.minHours ?? dataObj?.minHours),
+    maxHours: numOrNull(inner.maxHours ?? dataObj?.maxHours),
     registeredCount: regs ? regs.length : null,
     holds,
     timeTickets,
@@ -901,6 +1027,13 @@ async function resolveTerm(input?: string): Promise<{ term?: BannerTerm; all: Ba
   const all = await fetchBannerTerms();
   const purdueIo = input?.trim() ? [] : await fetchPurdueIoTermsSafe();
   return { term: resolveBannerTerm(all, purdueIo, input), all };
+}
+
+/** Resolve a Banner term name or code for other authenticated Banner tools. */
+export async function resolveBannerTermForTool(
+  input?: string,
+): Promise<{ term?: BannerTerm; all: BannerTerm[] }> {
+  return resolveTerm(input);
 }
 
 async function selectSearchTerm(termCode: string): Promise<void> {
@@ -1204,18 +1337,19 @@ export function registerBanner(server: McpServer) {
         const { term: t } = await resolveTerm(term);
         if (!t) return text(`Unknown term "${term ?? ""}". Call banner_terms.`, true);
 
-        const [histRaw, eventsRaw] = await Promise.all([
+        const [histRaw, profile] = await Promise.all([
           bannerAuthGetJson<Record<string, unknown>>(
             `registrationHistory/reset?term=${encodeURIComponent(t.code)}`,
           ),
-          bannerAuthGetJson<unknown>("classRegistration/getRegistrationEvents?termFilter="),
+          fetchStudentProfileData(t.code).catch((err) => {
+            if (isEntraAuthRequiredError(err)) throw err;
+            return null;
+          }),
         ]);
 
-        const merged = {
-          ...(histRaw ?? {}),
-          ...(Array.isArray(eventsRaw) ? { events: eventsRaw } : {}),
-        };
-        const status = parseRegistrationStatus(merged);
+        const status = parseRegistrationStatus(
+          mergeProfileIntoRegistrationStatus(histRaw, profile),
+        );
         return text(
           formatRegistrationStatus({
             termName: t.name,

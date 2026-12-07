@@ -214,6 +214,14 @@ test("student-profile: extractStudentIdFromHtml, formatStudentProfile objects/PU
   assert.match(formatted, /Holds: 0/);
   assert.equal(/\b\d{9}\b/.test(formatted), false);
 
+  const termScoped = formatStudentProfile({
+    termName: "Spring 2027",
+    termCode: "202720",
+    holdCount: 0,
+  });
+  assert.match(termScoped, /^Purdue Student Profile — Spring 2027 \(202720\) · /);
+  assert.match(formatted, /^Purdue Student Profile · /);
+
   assert.equal(pathMatches("/StudentSelfService", "/StudentSelfService"), true);
   assert.equal(pathMatches("/", "/StudentSelfService"), true);
   assert.equal(pathMatches("/StudentRegistrationSsb", "/StudentSelfService"), false);

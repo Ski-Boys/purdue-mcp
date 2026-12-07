@@ -8,6 +8,7 @@ import {
   formatEntraAuthError,
   formatRegistrationStatus,
   formatSectionDetails,
+  mergeProfileIntoRegistrationStatus,
   padCourseNumber,
   parseBannerSchedule,
   parseBannerTerms,
@@ -272,6 +273,59 @@ test("parseBannerSchedule & parseRegistrationStatus handle enrolled schedule, ho
   assert.match(statusText, /Holds \(1\):/);
   assert.match(statusText, /Advisor Hold/);
   assert.match(statusText, /Time Tickets \/ Events:/);
+
+  const ignoredEvents = parseRegistrationStatus({
+    events: [{ title: "Information Systems" }, { title: "Planet Earth" }],
+  });
+  assert.equal(ignoredEvents.timeTickets.length, 0);
+
+  const ssbTickets = parseRegistrationStatus({
+    timeTickets: [
+      {
+        startDateDescription: "12/07/2026",
+        endDateDescription: "12/07/2026",
+        startTime: "1245",
+        endTime: "2359",
+      },
+    ],
+  });
+  const ssbText = formatRegistrationStatus({
+    termName: "Spring 2027",
+    termCode: "202720",
+    status: ssbTickets,
+    timestampLabel: "Mon, Dec 7, 8:00 AM",
+  });
+  assert.match(ssbText, /12\/07\/2026 12:45 PM → 12\/07\/2026 11:59 PM/);
+
+  const mergedStatus = parseRegistrationStatus(
+    mergeProfileIntoRegistrationStatus(
+      { data: { registrations: [{ crn: "35051" }] } },
+      {
+        regStudentStatus: { allowsRegistration: true, description: "Active" },
+        holdCount: 1,
+        registeredHours: 12,
+        minHours: "-1",
+        maxHours: "-1",
+        timeTickets: [
+          {
+            startDateDescription: "12/07/2026",
+            endDateDescription: "12/07/2026",
+            startTime: "1245",
+            endTime: "2359",
+          },
+        ],
+      },
+    ),
+  );
+  assert.equal(mergedStatus.registrationPermitted, true);
+  assert.equal(mergedStatus.totalCredit, 12);
+  assert.equal(mergedStatus.minHours, null);
+  assert.equal(mergedStatus.maxHours, null);
+  assert.equal(mergedStatus.registeredCount, 1);
+  assert.equal(mergedStatus.holds.length, 1);
+  assert.match(mergedStatus.holds[0].description, /1 active hold/);
+  assert.equal(mergedStatus.timeTickets[0].beginTime, "12:45 PM");
+  assert.equal(mergedStatus.timeTickets[0].endTime, "11:59 PM");
 });
 
 test("Simple Syllabus JSON & HTML parsing and formatting", () => {

@@ -1,9 +1,10 @@
+import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { authenticatedFetch, DEFAULT_ENTRA_SERVICES } from "../lib/entra-auth.js";
 import { stripHtml } from "../lib/http.js";
 import { text, type ToolResult } from "../lib/result.js";
 import { campusNowLabel } from "../lib/time.js";
-import { runWithEntraHandling } from "./banner.js";
+import { resolveBannerTermForTool, runWithEntraHandling } from "./banner.js";
 
 export const SELFSERVICE_CONFIG = DEFAULT_ENTRA_SERVICES.selfservice;
 const BASE = "https://apps.mypurdue.purdue.edu/StudentSelfService";
@@ -35,6 +36,8 @@ export interface RegStatusObject {
 }
 
 export interface StudentProfileInput {
+  termName?: string;
+  termCode?: string;
   standingAsOf?: string | StandingObject | null;
   academicStanding?: string | StandingObject | null;
   enrollmentStatus?: string | RegStatusObject | null;
@@ -104,7 +107,7 @@ function redactPuid(s: string): string {
   return s.replace(/\b\d{9}\b/g, "<PUID>");
 }
 
-function formatClockHhmm(hhmm?: string): string {
+export function formatClockHhmm(hhmm?: string): string {
   if (!hhmm || !/^\d{4}$/.test(hhmm)) return hhmm ?? "";
   const h = Number(hhmm.slice(0, 2));
   const m = hhmm.slice(2, 4);
@@ -128,7 +131,13 @@ function isSentinelHour(v: number | string | null | undefined): boolean {
 
 /** Format Banner Student Self-Service profile JSON into a clean read-only summary. */
 export function formatStudentProfile(data: StudentProfileInput): string {
-  const out = [`Purdue Student Profile · ${campusNowLabel()}`];
+  const termLabel =
+    data.termName && data.termCode && data.termName !== data.termCode
+      ? ` — ${data.termName} (${data.termCode})`
+      : data.termName || data.termCode
+        ? ` — ${data.termName || data.termCode}`
+        : "";
+  const out = [`Purdue Student Profile${termLabel} · ${campusNowLabel()}`];
 
   const standingText = readLabelled(data.academicStanding);
   const asOfText = readLabelled(data.standingAsOf);
@@ -258,6 +267,86 @@ async function fetchSelfServiceJson<T = Record<string, unknown>>(path: string): 
   }
 }
 
+/** Fetch Banner Student Self-Service profile data, optionally scoped to a Banner term code. */
+export async function fetchStudentProfileData(termCode?: string): Promise<StudentProfileInput> {
+  return withSelfServiceLock(async () => {
+    const cleanTerm = termCode?.trim() || "";
+    let pageRes = await authenticatedFetch(
+      SELFSERVICE_CONFIG,
+      cleanTerm
+        ? `${BASE}/ssb/studentProfile?term=${encodeURIComponent(cleanTerm)}`
+        : `${BASE}/ssb/studentProfile`,
+      {
+        headers: { Accept: "text/html,application/xhtml+xml,*/*;q=0.8" },
+        timeoutMs: 30_000,
+      },
+    );
+    let html = await pageRes.text();
+    let studentId = pageRes.ok ? extractStudentIdFromHtml(html) : null;
+
+    if (cleanTerm && (!pageRes.ok || !studentId)) {
+      pageRes = await authenticatedFetch(SELFSERVICE_CONFIG, `${BASE}/ssb/studentProfile`, {
+        headers: { Accept: "text/html,application/xhtml+xml,*/*;q=0.8" },
+        timeoutMs: 30_000,
+      });
+      html = await pageRes.text();
+      studentId = pageRes.ok ? extractStudentIdFromHtml(html) : null;
+    }
+
+    if (!pageRes.ok) {
+      throw new Error(`Student Self-Service returned HTTP ${pageRes.status}`);
+    }
+    if (!studentId) {
+      throw new Error("Could not resolve Student Self-Service profile context.");
+    }
+
+    const sid = encodeURIComponent(studentId);
+    const termQs = cleanTerm ? `&term=${encodeURIComponent(cleanTerm)}` : "";
+
+    const [notices, holds, gpa, courses] = await Promise.all([
+      fetchSelfServiceJson<{
+        standingAsOf?: string | StudentProfileInput["standingAsOf"];
+        academicStanding?: string | StudentProfileInput["academicStanding"];
+        enrollmentStatus?: string | StudentProfileInput["enrollmentStatus"];
+        regStudentStatus?: string | StudentProfileInput["regStudentStatus"];
+        timeTickets?: StudentProfileInput["timeTickets"];
+      }>(`studentProfile/viewRegistrationNotices?studentId=${sid}${termQs}`),
+      fetchSelfServiceJson<{ holdCount?: number; hasHidden?: boolean }>(
+        `studentHolds/getHoldsCountCacheHolds?studentId=${sid}${termQs}`,
+      ),
+      fetchSelfServiceJson<{
+        overallGpa?: string | number;
+        overallHours?: string | number;
+        gpas?: StudentGpaEntry[];
+      }>(`studentProfile/viewGPAHoursList?studentId=${sid}${termQs || "&"}`),
+      fetchSelfServiceJson<{
+        courses?: StudentProfileInput["registeredCourses"];
+        registeredHours?: number | string;
+        minHours?: number | string;
+        maxHours?: number | string;
+      }>(`studentProfile/viewRegisteredCourseList?studentId=${sid}${termQs}`),
+    ]);
+
+    return {
+      standingAsOf: notices?.standingAsOf,
+      academicStanding: notices?.academicStanding,
+      enrollmentStatus: notices?.enrollmentStatus,
+      regStudentStatus: notices?.regStudentStatus,
+      timeTickets: notices?.timeTickets,
+      holdCount: holds?.holdCount,
+      hasHiddenHolds: holds?.hasHidden,
+      overallGpa: gpa?.overallGpa,
+      overallHours: gpa?.overallHours,
+      gpas: gpa?.gpas,
+      registeredHours: courses?.registeredHours,
+      minHours: courses?.minHours,
+      maxHours: courses?.maxHours,
+      registeredCourses: courses?.courses,
+      htmlSummary: extractProfileSummaryFromHtml(html),
+    };
+  });
+}
+
 export function registerStudentProfile(server: McpServer): void {
   server.registerTool(
     "my_student_profile",
@@ -265,72 +354,39 @@ export function registerStudentProfile(server: McpServer): void {
       title: "My Purdue Student Profile (GPA, standing, hours, holds)",
       description:
         "Strictly read-only lookup of your Banner 9 Student Self-Service profile: academic standing, overall GPA and earned credit hours, registration notices/time tickets, hold count, and active registered hours.",
-      inputSchema: {},
+      inputSchema: {
+        term: z
+          .string()
+          .optional()
+          .describe(
+            "Term code ('202720') or name ('Spring 2027'). Defaults to Banner Student Profile's default term; pass a term to inspect that term's time tickets and registered courses.",
+          ),
+      },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
-    async (): Promise<ToolResult> =>
+    async ({ term }): Promise<ToolResult> =>
       runWithEntraHandling("Purdue Student Profile", async () => {
-        return withSelfServiceLock(async () => {
-          const pageRes = await authenticatedFetch(SELFSERVICE_CONFIG, `${BASE}/ssb/studentProfile`, {
-            headers: { Accept: "text/html,application/xhtml+xml,*/*;q=0.8" },
-            timeoutMs: 30_000,
-          });
-          const html = await pageRes.text();
-          if (!pageRes.ok) {
-            throw new Error(`Student Self-Service returned HTTP ${pageRes.status}`);
+        let resolved: { code: string; name: string } | undefined;
+        if (term?.trim()) {
+          const { term: t } = await resolveBannerTermForTool(term);
+          if (t) {
+            resolved = { code: t.code, name: t.name };
+          } else if (/^\d{6}$/.test(term.trim())) {
+            const code = term.trim();
+            resolved = { code, name: code };
+          } else {
+            return text(`Unknown term "${term}". Call banner_terms.`, true);
           }
+        }
 
-          const studentId = extractStudentIdFromHtml(html);
-          if (!studentId) {
-            throw new Error("Could not resolve Student Self-Service profile context.");
-          }
-
-          const sid = encodeURIComponent(studentId);
-          const notices = await fetchSelfServiceJson<{
-            standingAsOf?: string | StudentProfileInput["standingAsOf"];
-            academicStanding?: string | StudentProfileInput["academicStanding"];
-            enrollmentStatus?: string | StudentProfileInput["enrollmentStatus"];
-            regStudentStatus?: string | StudentProfileInput["regStudentStatus"];
-            timeTickets?: StudentProfileInput["timeTickets"];
-          }>(`studentProfile/viewRegistrationNotices?studentId=${sid}`);
-
-          const holds = await fetchSelfServiceJson<{ holdCount?: number; hasHidden?: boolean }>(
-            `studentHolds/getHoldsCountCacheHolds?studentId=${sid}`,
-          );
-
-          const gpa = await fetchSelfServiceJson<{
-            overallGpa?: string | number;
-            overallHours?: string | number;
-            gpas?: StudentGpaEntry[];
-          }>(`studentProfile/viewGPAHoursList?studentId=${sid}&`);
-
-          const courses = await fetchSelfServiceJson<{
-            courses?: StudentProfileInput["registeredCourses"];
-            registeredHours?: number | string;
-            minHours?: number | string;
-            maxHours?: number | string;
-          }>(`studentProfile/viewRegisteredCourseList?studentId=${sid}`);
-
-          return text(
-            formatStudentProfile({
-              standingAsOf: notices?.standingAsOf,
-              academicStanding: notices?.academicStanding,
-              enrollmentStatus: notices?.enrollmentStatus,
-              regStudentStatus: notices?.regStudentStatus,
-              timeTickets: notices?.timeTickets,
-              holdCount: holds?.holdCount,
-              hasHiddenHolds: holds?.hasHidden,
-              overallGpa: gpa?.overallGpa,
-              overallHours: gpa?.overallHours,
-              gpas: gpa?.gpas,
-              registeredHours: courses?.registeredHours,
-              minHours: courses?.minHours,
-              maxHours: courses?.maxHours,
-              registeredCourses: courses?.courses,
-              htmlSummary: extractProfileSummaryFromHtml(html),
-            }),
-          );
-        });
+        const profile = await fetchStudentProfileData(resolved?.code);
+        return text(
+          formatStudentProfile({
+            ...profile,
+            termName: resolved?.name,
+            termCode: resolved?.code,
+          }),
+        );
       }),
   );
 }
