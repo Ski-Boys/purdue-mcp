@@ -19,7 +19,7 @@ import {
   SPAN_KIND_SERVER,
   withSpan,
 } from "./lib/telemetry.js";
-import { createServer } from "./server.js";
+import { acquireHttpMcpServer, prewarmHttpMcpServerPool } from "./server.js";
 
 const PORT = Number(process.env.PORT ?? 8971);
 const HOST = process.env.HOST ?? "127.0.0.1";
@@ -193,8 +193,8 @@ export async function handleHttpRequest(req: IncomingMessage, res: ServerRespons
       },
     },
     async (span) => {
-      // Stateless: no session id, no reuse across requests.
-      const server = createServer();
+      // Stateless: 1:1 fresh disconnected McpServer <-> StreamableHTTPServerTransport per request.
+      const server = acquireHttpMcpServer();
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
 
       res.on("close", () => {
@@ -247,6 +247,7 @@ if (isEntry) {
     });
   });
 
+  prewarmHttpMcpServerPool();
   server.listen(PORT, HOST, () => {
     console.error(
       `purdue-mcp streamable-http v${SERVER_VERSION} listening on http://${HOST}:${PORT}${PATH}`,

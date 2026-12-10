@@ -1,13 +1,25 @@
 import { inflateRawSync } from "node:zlib";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { browserFetch } from "../lib/browser.js";
-import { stripHtml } from "../lib/http.js";
+import { BROWSER_UA, directFetch, PublicCookieJar, stripHtml } from "../lib/http.js";
+import { TtlCache } from "../lib/ttl-cache.js";
 import { text, type ToolResult } from "../lib/result.js";
 import { padCourseNumber } from "./banner.js";
 
 export const COURSE_INSIGHTS_BASE = "https://sswis.mypurdue.purdue.edu/CourseInsights";
 const SESSION_TTL_MS = 10 * 60 * 1000;
+const SEARCH_CACHE_TTL_MS = 30 * 60_000; // 30m
+const DOC_CACHE_TTL_MS = 6 * 60 * 60_000; // 6h
+
+const courseInsightsCampusCache = new TtlCache<{ docs: CourseInsightsDoc[]; lockedTerms: string[] }>({
+  maxEntries: 256,
+});
+const courseInsightsInstructorCache = new TtlCache<CourseInsightsSearchResult>({
+  maxEntries: 128,
+});
+const courseInsightsDocCache = new TtlCache<{ meta: string; extracted: string }>({
+  maxEntries: 128,
+});
 
 export type CourseInsightsCampus = "PWL" | "PIN" | "CEC" | "all";
 
@@ -389,62 +401,146 @@ export function formatCourseInsightsCompact(
   return lines.join("\n");
 }
 
-let lastSessionAt = 0;
+interface CourseInsightsJarEntry {
+  jar: PublicCookieJar;
+  at: number;
+}
 
-async function ensureCourseInsightsSession(forceRefresh = false): Promise<void> {
-  if (!forceRefresh && lastSessionAt > 0 && Date.now() - lastSessionAt < SESSION_TTL_MS) {
-    return;
-  }
-  const res = await browserFetch(`${COURSE_INSIGHTS_BASE}/`, { timeoutMs: 25_000 });
+const idleCourseInsightsJars: CourseInsightsJarEntry[] = [];
+const readCourseInsightsJar: CourseInsightsJarEntry = {
+  jar: new PublicCookieJar(),
+  at: 0,
+};
+let inFlightReadBootstrap: Promise<PublicCookieJar> | null = null;
+
+async function bootstrapCourseInsightsJar(jar: PublicCookieJar): Promise<PublicCookieJar> {
+  jar.clear();
+  const res = await directFetch(`${COURSE_INSIGHTS_BASE}/`, {
+    cookieJar: jar,
+    headers: { "User-Agent": BROWSER_UA },
+    timeoutMs: 25_000,
+  });
   await res.body?.cancel().catch(() => {});
   if (!res.ok) {
     throw new Error(`Course Insights returned HTTP ${res.status} on session bootstrap.`);
   }
-  lastSessionAt = Date.now();
+  return jar;
+}
+
+async function acquireCourseInsightsSearchJar(forceRefresh = false): Promise<CourseInsightsJarEntry> {
+  const now = Date.now();
+  if (!forceRefresh) {
+    while (idleCourseInsightsJars.length > 0) {
+      const candidate = idleCourseInsightsJars.pop()!;
+      if (now - candidate.at < SESSION_TTL_MS && candidate.jar.size > 0) {
+        return candidate;
+      }
+    }
+  }
+  const jar = new PublicCookieJar();
+  await bootstrapCourseInsightsJar(jar);
+  return { jar, at: Date.now() };
+}
+
+function releaseCourseInsightsSearchJar(entry: CourseInsightsJarEntry, healthy: boolean): void {
+  if (!healthy || entry.jar.size === 0 || idleCourseInsightsJars.length >= 8) return;
+  idleCourseInsightsJars.push({ jar: entry.jar, at: Date.now() });
+}
+
+async function ensureCourseInsightsReadJar(forceRefresh = false): Promise<PublicCookieJar> {
+  if (
+    !forceRefresh &&
+    readCourseInsightsJar.at > 0 &&
+    Date.now() - readCourseInsightsJar.at < SESSION_TTL_MS &&
+    readCourseInsightsJar.jar.size > 0
+  ) {
+    return readCourseInsightsJar.jar;
+  }
+  if (inFlightReadBootstrap && !forceRefresh) {
+    return inFlightReadBootstrap;
+  }
+  const work = (async () => {
+    await bootstrapCourseInsightsJar(readCourseInsightsJar.jar);
+    readCourseInsightsJar.at = Date.now();
+    return readCourseInsightsJar.jar;
+  })().finally(() => {
+    if (inFlightReadBootstrap === work) {
+      inFlightReadBootstrap = null;
+    }
+  });
+  inFlightReadBootstrap = work;
+  return work;
 }
 
 async function postCourseInsightsForm(
+  jar: PublicCookieJar,
   path: string,
   params: Record<string, string>,
-  forceRefresh = false,
-): Promise<string> {
-  await ensureCourseInsightsSession(forceRefresh);
+): Promise<{ status: number; body: string; ok: boolean }> {
   const body = new URLSearchParams(params).toString();
-  const res = await browserFetch(`${COURSE_INSIGHTS_BASE}/${path}`, {
+  const res = await directFetch(`${COURSE_INSIGHTS_BASE}/${path}`, {
     method: "POST",
+    cookieJar: jar,
     headers: {
       "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
       "X-Requested-With": "XMLHttpRequest",
+      "User-Agent": BROWSER_UA,
     },
     body,
     timeoutMs: 25_000,
   });
   const textBody = await res.text();
-  if ((res.status === 401 || res.status === 403 || (!textBody.trim() && res.ok)) && !forceRefresh) {
-    return postCourseInsightsForm(path, params, true);
-  }
-  if (!res.ok) {
-    throw new Error(`Course Insights returned HTTP ${res.status} for ${path}.`);
-  }
-  return textBody;
+  return { status: res.status, body: textBody, ok: res.ok };
 }
 
 async function fetchDocsForCourseAndCampus(
   courseLabel: string,
   campus: Exclude<CourseInsightsCampus, "all">,
 ): Promise<{ docs: CourseInsightsDoc[]; lockedTerms: string[] }> {
-  await postCourseInsightsForm("courseDocument/searchCourseDocs", {
-    update: "searchResultBody",
-    searchCampus: campus,
-    inputSubjectCourse: courseLabel,
+  const cacheKey = `campus:${courseLabel}:${campus}`;
+  return courseInsightsCampusCache.getOrLoad(cacheKey, SEARCH_CACHE_TTL_MS, async () => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const entry = await acquireCourseInsightsSearchJar(attempt > 0);
+      let healthy = false;
+      try {
+        const searchRes = await postCourseInsightsForm(entry.jar, "courseDocument/searchCourseDocs", {
+          update: "searchResultBody",
+          searchCampus: campus,
+          inputSubjectCourse: courseLabel,
+        });
+        if (
+          attempt === 0 &&
+          (searchRes.status === 401 || searchRes.status === 403 || (!searchRes.body.trim() && searchRes.ok))
+        ) {
+          continue;
+        }
+        if (!searchRes.ok) {
+          throw new Error(`Course Insights returned HTTP ${searchRes.status} for courseDocument/searchCourseDocs.`);
+        }
+
+        const displayRes = await postCourseInsightsForm(entry.jar, "courseDocument/displayDocs", {
+          update: "detailsBody",
+          name: courseLabel,
+          instrPidm: "null",
+          mode: "course",
+        });
+        if (
+          attempt === 0 &&
+          (displayRes.status === 401 || displayRes.status === 403 || (!displayRes.body.trim() && displayRes.ok))
+        ) {
+          continue;
+        }
+        if (!displayRes.ok) {
+          throw new Error(`Course Insights returned HTTP ${displayRes.status} for courseDocument/displayDocs.`);
+        }
+        healthy = true;
+        return parseCourseInsightsDocsHtml(displayRes.body, courseLabel);
+      } finally {
+        releaseCourseInsightsSearchJar(entry, healthy);
+      }
+    }
+    throw new Error("Course Insights search failed after session refresh.");
   });
-  const html = await postCourseInsightsForm("courseDocument/displayDocs", {
-    update: "detailsBody",
-    name: courseLabel,
-    instrPidm: "null",
-    mode: "course",
-  });
-  return parseCourseInsightsDocsHtml(html, courseLabel);
 }
 
 /**
@@ -503,10 +599,15 @@ interface SuggestInstructorEntry {
 }
 
 async function fetchInstructorSuggestions(query: string): Promise<SuggestInstructorEntry[]> {
-  await ensureCourseInsightsSession();
+  const jar = await ensureCourseInsightsReadJar();
   const url = `${COURSE_INSIGHTS_BASE}/courseDocument/suggestInstructor?term=${encodeURIComponent(query)}`;
-  const res = await browserFetch(url, {
-    headers: { "X-Requested-With": "XMLHttpRequest", Accept: "application/json, */*" },
+  const res = await directFetch(url, {
+    cookieJar: jar,
+    headers: {
+      "X-Requested-With": "XMLHttpRequest",
+      Accept: "application/json, */*",
+      "User-Agent": BROWSER_UA,
+    },
     timeoutMs: 25_000,
   });
   if (!res.ok) return [];
@@ -527,68 +628,95 @@ export async function searchCourseInsightsByInstructor(
   term?: string,
 ): Promise<CourseInsightsSearchResult> {
   const clean = instructor.trim();
-  const parts = clean.split(/\s+/).filter(Boolean);
-  const queries: string[] = [clean];
-  if (parts.length >= 2 && !clean.includes(",")) {
-    queries.push(`${parts[parts.length - 1]}, ${parts[0]}`);
-  }
-  if (parts.length >= 2) {
-    queries.push(parts[parts.length - 1]);
-  }
-
-  let suggestions: SuggestInstructorEntry[] = [];
-  for (const q of queries) {
-    suggestions = await fetchInstructorSuggestions(q);
-    if (suggestions.length) break;
-  }
-
-  if (!suggestions.length) {
-    return { campus, docs: [], lockedTerms: [] };
-  }
-
-  const best = suggestions[0];
-  const lastWord = (parts[parts.length - 1] ?? clean).replace(/,.*$/, "");
   const effectiveCampus: Exclude<CourseInsightsCampus, "all"> = campus === "all" ? "PWL" : campus;
+  const cacheKey = `instr:${clean.toLowerCase()}:${effectiveCampus}:${(term ?? "").trim().toLowerCase()}`;
 
-  const listHtml = await postCourseInsightsForm("courseDocument/searchInstructorDocs", {
-    update: "searchResultBody",
-    searchCampus: effectiveCampus,
-    inputInstructor: best.value ?? best.label ?? clean,
-    searchInstructorPidm: String(best.id),
-  });
-
-  const courses = parseCourseInsightsInstructorCoursesHtml(listHtml)
-    .filter((c) => c.hasDocs)
-    .slice(0, 3);
-
-  const docs: CourseInsightsDoc[] = [];
-  const lockedTerms: string[] = [];
-  const seenDocs = new Set<string>();
-  const seenLocked = new Set<string>();
-
-  for (const entry of courses) {
-    const html = await postCourseInsightsForm("courseDocument/displayDocs", {
-      update: "detailsBody",
-      name: entry.course,
-      instrPidm: String(best.id),
-      mode: "instructor",
-    });
-    const parsed = parseCourseInsightsDocsHtml(html, entry.course);
-    for (const d of filterCourseInsightsDocs(parsed.docs, { term, instructor: lastWord })) {
-      const key = `${d.kind}:${d.docId}`;
-      if (seenDocs.has(key)) continue;
-      seenDocs.add(key);
-      docs.push(d);
+  return courseInsightsInstructorCache.getOrLoad(cacheKey, SEARCH_CACHE_TTL_MS, async () => {
+    const parts = clean.split(/\s+/).filter(Boolean);
+    const queries: string[] = [clean];
+    if (parts.length >= 2 && !clean.includes(",")) {
+      queries.push(`${parts[parts.length - 1]}, ${parts[0]}`);
     }
-    for (const lt of parsed.lockedTerms) {
-      if (!seenLocked.has(lt)) {
-        seenLocked.add(lt);
-        lockedTerms.push(lt);
+    if (parts.length >= 2) {
+      queries.push(parts[parts.length - 1]);
+    }
+
+    let suggestions: SuggestInstructorEntry[] = [];
+    for (const q of queries) {
+      suggestions = await fetchInstructorSuggestions(q);
+      if (suggestions.length) break;
+    }
+
+    if (!suggestions.length) {
+      return { campus, docs: [], lockedTerms: [] };
+    }
+
+    const best = suggestions[0];
+    const lastWord = (parts[parts.length - 1] ?? clean).replace(/,.*$/, "");
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const entry = await acquireCourseInsightsSearchJar(attempt > 0);
+      let healthy = false;
+      try {
+        const listRes = await postCourseInsightsForm(entry.jar, "courseDocument/searchInstructorDocs", {
+          update: "searchResultBody",
+          searchCampus: effectiveCampus,
+          inputInstructor: best.value ?? best.label ?? clean,
+          searchInstructorPidm: String(best.id),
+        });
+        if (
+          attempt === 0 &&
+          (listRes.status === 401 || listRes.status === 403 || (!listRes.body.trim() && listRes.ok))
+        ) {
+          continue;
+        }
+        if (!listRes.ok) {
+          throw new Error(`Course Insights returned HTTP ${listRes.status} for courseDocument/searchInstructorDocs.`);
+        }
+
+        const courses = parseCourseInsightsInstructorCoursesHtml(listRes.body)
+          .filter((c) => c.hasDocs)
+          .slice(0, 3);
+
+        const docs: CourseInsightsDoc[] = [];
+        const lockedTerms: string[] = [];
+        const seenDocs = new Set<string>();
+        const seenLocked = new Set<string>();
+
+        for (const cEntry of courses) {
+          const dispRes = await postCourseInsightsForm(entry.jar, "courseDocument/displayDocs", {
+            update: "detailsBody",
+            name: cEntry.course,
+            instrPidm: String(best.id),
+            mode: "instructor",
+          });
+          if (!dispRes.ok) {
+            throw new Error(`Course Insights returned HTTP ${dispRes.status} for courseDocument/displayDocs.`);
+          }
+          const parsed = parseCourseInsightsDocsHtml(dispRes.body, cEntry.course);
+          for (const d of filterCourseInsightsDocs(parsed.docs, { term, instructor: lastWord })) {
+            const key = `${d.kind}:${d.docId}`;
+            if (seenDocs.has(key)) continue;
+            seenDocs.add(key);
+            docs.push(d);
+          }
+          for (const lt of parsed.lockedTerms) {
+            if (!seenLocked.has(lt)) {
+              seenLocked.add(lt);
+              lockedTerms.push(lt);
+            }
+          }
+        }
+
+        healthy = true;
+        return { campus: effectiveCampus, docs, lockedTerms };
+      } finally {
+        releaseCourseInsightsSearchJar(entry, healthy);
       }
     }
-  }
 
-  return { campus: effectiveCampus, docs, lockedTerms };
+    throw new Error("Course Insights instructor search failed after session refresh.");
+  });
 }
 
 function parseContentDispositionFilename(header: string | null): string | undefined {
@@ -612,44 +740,66 @@ export async function readCourseInsightsDocument(
     throw new Error(`Invalid Course Insights doc_id "${docId}": expected digits only.`);
   }
 
-  await ensureCourseInsightsSession();
-  const path =
-    kind === "page"
-      ? `/content/showCoursePage/${id}`
-      : `/courseDocument/downloadFile/${id}`;
-  const url = `${COURSE_INSIGHTS_BASE}${path}`;
+  const cacheKey = `doc:${kind}:${id}`;
+  const { meta, extracted } = await courseInsightsDocCache.getOrLoad(
+    cacheKey,
+    DOC_CACHE_TTL_MS,
+    async () => {
+      const jar = await ensureCourseInsightsReadJar();
+      const path =
+        kind === "page"
+          ? `/content/showCoursePage/${id}`
+          : `/courseDocument/downloadFile/${id}`;
+      const url = `${COURSE_INSIGHTS_BASE}${path}`;
 
-  const res = await browserFetch(url, { timeoutMs: 30_000 });
-  if (!res.ok) {
-    await res.body?.cancel().catch(() => {});
-    throw new Error(`Course Insights returned HTTP ${res.status} for ${path}.`);
-  }
+      let res = await directFetch(url, {
+        cookieJar: jar,
+        headers: { "User-Agent": BROWSER_UA },
+        timeoutMs: 30_000,
+      });
+      if (res.status === 401 || res.status === 403) {
+        await res.body?.cancel().catch(() => {});
+        const refreshedJar = await ensureCourseInsightsReadJar(true);
+        res = await directFetch(url, {
+          cookieJar: refreshedJar,
+          headers: { "User-Agent": BROWSER_UA },
+          timeoutMs: 30_000,
+        });
+      }
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        throw new Error(`Course Insights returned HTTP ${res.status} for ${path}.`);
+      }
 
-  const contentType = res.headers.get("content-type") ?? "";
-  const filename = parseContentDispositionFilename(res.headers.get("content-disposition"));
-  const bytes = new Uint8Array(await res.arrayBuffer());
+      const contentType = res.headers.get("content-type") ?? "";
+      const filename = parseContentDispositionFilename(res.headers.get("content-disposition"));
+      const bytes = new Uint8Array(await res.arrayBuffer());
 
-  if (kind === "file") {
-    const preview = new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(0, 256));
-    if (contentType.toLowerCase().includes("html") || /^\s*(?:<!doctype\s+html|<html\b)/i.test(preview)) {
-      throw new Error(
-        `Course Insights document ${id} redirected to an HTML login/error page (${url}). Older archived Course Insights files require Purdue authentication on ${COURSE_INSIGHTS_BASE}/.`,
-      );
-    }
-  }
+      if (kind === "file") {
+        const preview = new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(0, 256));
+        if (contentType.toLowerCase().includes("html") || /^\s*(?:<!doctype\s+html|<html\b)/i.test(preview)) {
+          throw new Error(
+            `Course Insights document ${id} redirected to an HTML login/error page (${url}). Older archived Course Insights files require Purdue authentication on ${COURSE_INSIGHTS_BASE}/.`,
+          );
+        }
+      }
 
-  const extracted = await extractCourseInsightsContent(bytes, contentType, filename);
+      const extractedText = await extractCourseInsightsContent(bytes, contentType, filename);
+      const docMeta = [
+        filename ? `Filename: ${filename}` : "",
+        contentType ? `Content-Type: ${contentType}` : "",
+        `URL: ${url}`,
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      return { meta: docMeta, extracted: extractedText };
+    },
+  );
+
   const clampedLimit = Math.max(500, Math.min(maxChars, 25_000));
   const truncated = extracted.length > clampedLimit;
   const body = truncated ? `${extracted.slice(0, clampedLimit)}\n\n[Truncated at ${clampedLimit} chars]` : extracted;
-
-  const meta = [
-    filename ? `Filename: ${filename}` : "",
-    contentType ? `Content-Type: ${contentType}` : "",
-    `URL: ${url}`,
-  ]
-    .filter(Boolean)
-    .join("\n");
 
   return `${meta}\n\n${body || "(No extractable text found in document.)"}`;
 }

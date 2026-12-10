@@ -6,7 +6,7 @@ import { extractCourseCode } from "../lib/write-guard.js";
 
 const BASE = "https://boilerclasses.com";
 const DETAIL_URL_BASE = `${BASE}/detail`;
-const CACHE_TTL_MS = 10 * 60_000;
+const CACHE_TTL_MS = 60 * 60_000; // 1h
 
 export const ALL_LEVELS = [100, 200, 300, 400, 500, 600, 700, 800, 900] as const;
 

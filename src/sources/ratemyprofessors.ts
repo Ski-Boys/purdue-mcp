@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { browserFetch } from "../lib/browser.js";
+import { directFetch } from "../lib/http.js";
+import { TtlCache } from "../lib/ttl-cache.js";
 import { text, type ToolResult } from "../lib/result.js";
 
 const RMP_GRAPHQL_URL = "https://www.ratemyprofessors.com/graphql";
@@ -133,26 +134,9 @@ export interface RmpTeacherSummary {
   topTags: string[];
 }
 
-const rmpCache = new Map<string, { at: number; ttlMs: number; value: unknown }>();
-const inFlightLookups = new Map<string, Promise<RmpTeacherSummary | null>>();
-
-function getCached<T>(key: string): { hit: true; value: T } | { hit: false } {
-  const entry = rmpCache.get(key);
-  if (!entry) return { hit: false };
-  if (Date.now() - entry.at > entry.ttlMs) {
-    rmpCache.delete(key);
-    return { hit: false };
-  }
-  return { hit: true, value: entry.value as T };
-}
-
-function setCached(key: string, value: unknown, ttlMs = FOUND_CACHE_TTL_MS): void {
-  if (rmpCache.size >= MAX_CACHE_ENTRIES) {
-    const oldest = rmpCache.keys().next().value;
-    if (oldest) rmpCache.delete(oldest);
-  }
-  rmpCache.set(key, { at: Date.now(), ttlMs, value });
-}
+const rmpNodesCache = new TtlCache<RmpTeacherNode[]>({ maxEntries: MAX_CACHE_ENTRIES });
+const rmpTeacherCache = new TtlCache<RmpTeacherNode | null>({ maxEntries: MAX_CACHE_ENTRIES });
+const rmpSummaryCache = new TtlCache<RmpTeacherSummary | null>({ maxEntries: MAX_CACHE_ENTRIES });
 
 function tokenizeName(name: string): string[] {
   return name
@@ -254,7 +238,7 @@ async function rmpGraphql<T>(
   query: string,
   variables: Record<string, unknown>,
 ): Promise<T> {
-  const res = await browserFetch(RMP_GRAPHQL_URL, {
+  const res = await directFetch(RMP_GRAPHQL_URL, {
     method: "POST",
     headers: RMP_HEADERS,
     body: JSON.stringify({ query, variables }),
@@ -277,7 +261,7 @@ async function rmpGraphql<T>(
 async function searchViaBoilerClassesFallback(query: string): Promise<RmpTeacherNode[]> {
   try {
     const url = `${BC_RATINGS_BASE}/searchTeacher?name=${encodeURIComponent(query.trim())}&id=${encodeURIComponent(PURDUE_WL_SCHOOL_ID)}`;
-    const res = await browserFetch(url, { timeoutMs: 8_000 });
+    const res = await directFetch(url, { timeoutMs: 8_000 });
     if (!res.ok) return [];
     const data = (await res.json()) as {
       prof?: Array<{
@@ -297,7 +281,7 @@ async function searchViaBoilerClassesFallback(query: string): Promise<RmpTeacher
     // Enrich top hit with getTeacher for detailed stats if avgRating missing.
     const top = hits[0];
     if (top && top.avgRating === undefined) {
-      const detailRes = await browserFetch(
+      const detailRes = await directFetch(
         `${BC_RATINGS_BASE}/getTeacher?id=${encodeURIComponent(top.id)}`,
         { timeoutMs: 8_000 },
       ).catch(() => null);
@@ -330,37 +314,35 @@ async function searchPurdueTeachersRaw(
   ratingCount = 6,
 ): Promise<RmpTeacherNode[]> {
   const cacheKey = `search:${query.trim().toLowerCase()}:${first}:${ratingCount}`;
-  const cached = getCached<RmpTeacherNode[]>(cacheKey);
-  if (cached.hit) return cached.value;
-
-  let nodes: RmpTeacherNode[] = [];
-  try {
-    const data = await rmpGraphql<{
-      newSearch?: { teachers?: { edges?: Array<{ node?: RmpTeacherNode | null }> } };
-    }>(TEACHER_SEARCH_QUERY, {
-      text: query.trim(),
-      schoolID: PURDUE_WL_SCHOOL_ID,
-      first,
-      ratingCount,
-    });
-
-    nodes = (data.newSearch?.teachers?.edges ?? [])
-      .map((e) => e.node)
-      .filter((n): n is RmpTeacherNode => Boolean(n && n.legacyId));
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (!/\bHTTP (?:403|429)\b/.test(msg)) {
-      throw err;
-    }
-    nodes = await searchViaBoilerClassesFallback(query);
-  }
-
-  setCached(
+  return rmpNodesCache.getOrLoad(
     cacheKey,
-    nodes,
-    nodes.length ? FOUND_CACHE_TTL_MS : MISSING_CACHE_TTL_MS,
+    FOUND_CACHE_TTL_MS,
+    async () => {
+      try {
+        const data = await rmpGraphql<{
+          newSearch?: { teachers?: { edges?: Array<{ node?: RmpTeacherNode | null }> } };
+        }>(TEACHER_SEARCH_QUERY, {
+          text: query.trim(),
+          schoolID: PURDUE_WL_SCHOOL_ID,
+          first,
+          ratingCount,
+        });
+
+        return (data.newSearch?.teachers?.edges ?? [])
+          .map((e) => e.node)
+          .filter((n): n is RmpTeacherNode => Boolean(n && n.legacyId));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/\bHTTP (?:403|429)\b/.test(msg)) {
+          throw err;
+        }
+        return searchViaBoilerClassesFallback(query);
+      }
+    },
+    {
+      resolveTtlMs: (nodes) => (nodes.length ? FOUND_CACHE_TTL_MS : MISSING_CACHE_TTL_MS),
+    },
   );
-  return nodes;
 }
 
 /**
@@ -375,36 +357,30 @@ export async function fetchPurdueRmpProfessor(
   const clean = instructorName.trim();
   if (!clean) return null;
   const cacheKey = `summary:${clean.toLowerCase()}`;
-  const cached = getCached<RmpTeacherSummary | null>(cacheKey);
-  if (cached.hit) return cached.value;
-
-  const inflight = inFlightLookups.get(cacheKey);
-  if (inflight) return inflight;
-
-  const work = (async (): Promise<RmpTeacherSummary | null> => {
-    try {
-      let candidates = await searchPurdueTeachersRaw(clean, 6, ratingCount);
-      let picked = pickBestRmpTeacher(clean, candidates);
-      if (!picked) {
-        const tokens = tokenizeName(clean);
-        const lastName = tokens[tokens.length - 1];
-        if (tokens.length >= 2 && lastName) {
-          candidates = await searchPurdueTeachersRaw(lastName, 10, ratingCount);
-          picked = pickBestRmpTeacher(clean, candidates);
+  return rmpSummaryCache.getOrLoad(
+    cacheKey,
+    FOUND_CACHE_TTL_MS,
+    async () => {
+      try {
+        let candidates = await searchPurdueTeachersRaw(clean, 6, ratingCount);
+        let picked = pickBestRmpTeacher(clean, candidates);
+        if (!picked) {
+          const tokens = tokenizeName(clean);
+          const lastName = tokens[tokens.length - 1];
+          if (tokens.length >= 2 && lastName) {
+            candidates = await searchPurdueTeachersRaw(lastName, 10, ratingCount);
+            picked = pickBestRmpTeacher(clean, candidates);
+          }
         }
+        return picked ? toTeacherSummary(picked) : null;
+      } catch {
+        return null;
       }
-      const summary = picked ? toTeacherSummary(picked) : null;
-      setCached(cacheKey, summary, summary ? FOUND_CACHE_TTL_MS : MISSING_CACHE_TTL_MS);
-      return summary;
-    } catch {
-      return null;
-    } finally {
-      inFlightLookups.delete(cacheKey);
-    }
-  })();
-
-  inFlightLookups.set(cacheKey, work);
-  return work;
+    },
+    {
+      resolveTtlMs: (summary) => (summary ? FOUND_CACHE_TTL_MS : MISSING_CACHE_TTL_MS),
+    },
+  );
 }
 
 export function formatRmpSearchResults(
@@ -547,12 +523,19 @@ export function registerRateMyProfessors(server: McpServer): void {
       let teacher: RmpTeacherNode | null = null;
 
       if (/^\d{4,10}$/.test(clean)) {
-        const relayId = Buffer.from(`Teacher-${clean}`, "utf8").toString("base64");
-        const data = await rmpGraphql<{ node?: RmpTeacherNode | null }>(TEACHER_NODE_QUERY, {
-          id: relayId,
-          ratingCount: reviewFetchCount,
-        });
-        teacher = data.node ?? null;
+        teacher = await rmpTeacherCache.getOrLoad(
+          `node:${clean}:${reviewFetchCount}`,
+          FOUND_CACHE_TTL_MS,
+          async () => {
+            const relayId = Buffer.from(`Teacher-${clean}`, "utf8").toString("base64");
+            const data = await rmpGraphql<{ node?: RmpTeacherNode | null }>(TEACHER_NODE_QUERY, {
+              id: relayId,
+              ratingCount: reviewFetchCount,
+            });
+            return data.node ?? null;
+          },
+          { resolveTtlMs: (node) => (node ? FOUND_CACHE_TTL_MS : MISSING_CACHE_TTL_MS) },
+        );
       } else {
         let candidates = await searchPurdueTeachersRaw(clean, 6, reviewFetchCount);
         teacher = pickBestRmpTeacher(clean, candidates);

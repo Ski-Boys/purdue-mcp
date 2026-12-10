@@ -1,9 +1,9 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { browserFetch } from "../lib/browser.js";
 import { authenticatedFetch, type EntraServiceConfig } from "../lib/entra-auth.js";
 import { getServiceSession } from "../lib/entra-store.js";
-import { stripHtml } from "../lib/http.js";
+import { BROWSER_UA, directFetch, PublicCookieJar, stripHtml } from "../lib/http.js";
+import { TtlCache } from "../lib/ttl-cache.js";
 import { text, type ToolResult } from "../lib/result.js";
 import { padCourseNumber, runWithEntraHandling } from "./banner.js";
 import {
@@ -12,6 +12,12 @@ import {
 } from "./course-insights.js";
 
 const BASE = "https://purdue.simplesyllabus.com";
+const SYLLABUS_CACHE_TTL_MS = 60 * 60_000; // 1h
+
+const syllabusPublicJar = new PublicCookieJar();
+const syllabusSearchCache = new TtlCache<SyllabusSearchResult>({ maxEntries: 256 });
+const syllabusTermsCache = new TtlCache<string>({ maxEntries: 4 });
+const syllabusPublicDetailCache = new TtlCache<SyllabusDetail>({ maxEntries: 256 });
 
 export const SYLLABUS_CONFIG: EntraServiceConfig = {
   service: "syllabus",
@@ -391,10 +397,11 @@ type SyllabusFetchOutcome =
 async function fetchSyllabusEndpoint(url: string): Promise<SyllabusFetchOutcome> {
   let res: Response;
   try {
-    res = await browserFetch(url, {
+    res = await directFetch(url, {
+      cookieJar: syllabusPublicJar,
       headers: {
         Accept: "application/json, text/plain, */*",
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+        "User-Agent": BROWSER_UA,
       },
       timeoutMs: 25_000,
     });
@@ -471,6 +478,35 @@ function syllabusSearchUrl(params: Array<[string, string]>, page: number, pageSi
 }
 
 async function searchSyllabi(input: SyllabusSearchInput): Promise<SyllabusSearchResult> {
+  const maxPages = Math.max(1, Math.min(input.maxPages ?? 4, 10));
+  const pageSize = Math.max(10, Math.min(input.pageSize ?? 50, 200));
+  const campus: Campus = input.campus ?? "all";
+  const subj = input.subject?.trim().toUpperCase();
+  const num = input.number?.trim().toUpperCase();
+  const query = input.query?.trim();
+  const includeAllTerms = Boolean(input.includeAllTerms);
+
+  const cacheKey = `syl:${subj ?? ""}:${num ?? ""}:${query ?? ""}:${campus}:${includeAllTerms}:${maxPages}:${pageSize}`;
+  return syllabusSearchCache.getOrLoad(
+    cacheKey,
+    SYLLABUS_CACHE_TTL_MS,
+    () =>
+      searchSyllabiUncached({
+        subject: subj,
+        number: num,
+        query,
+        campus,
+        includeAllTerms,
+        maxPages,
+        pageSize,
+      }),
+    {
+      shouldCache: (res) => !res.blocked && res.pagesFetched > 0,
+    },
+  );
+}
+
+async function searchSyllabiUncached(input: SyllabusSearchInput): Promise<SyllabusSearchResult> {
   const maxPages = Math.max(1, Math.min(input.maxPages ?? 4, 10));
   const pageSize = Math.max(10, Math.min(input.pageSize ?? 50, 200));
   const campus: Campus = input.campus ?? "all";
@@ -664,51 +700,64 @@ function describeSyllabusMiss(
 }
 
 async function fetchSyllabusTerms(): Promise<string> {
-  const outcome = await fetchSyllabusEndpoint(`${BASE}/api2/term`);
-  if (outcome.kind !== "ok") return "";
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(outcome.body);
-  } catch {
-    return "";
-  }
-  const root = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
-  const rows = Array.isArray(parsed)
-    ? parsed
-    : Array.isArray(root.items)
-      ? root.items
-      : Array.isArray(root.terms)
-        ? root.terms
-        : [];
-  if (!rows.length) return "";
-  const lines: string[] = [];
-  for (const row of rows) {
-    if (!row || typeof row !== "object") continue;
-    const rec = row as Record<string, unknown>;
-    const name = cleanText(rec.name ?? rec.term_name ?? rec.title ?? "", 80);
-    if (!name) continue;
-    const published = rec.is_published === true || rec.published === true;
-    const start = cleanText(rec.start_date ?? rec.start ?? "", 40);
-    const end = cleanText(rec.end_date ?? rec.end ?? "", 40);
-    const dates = [start, end].filter(Boolean).join(" to ");
-    lines.push(`- ${name}${published ? "" : " (not published)"}${dates ? ` — ${dates}` : ""}`);
-  }
-  if (!lines.length) return "";
-  return `Simple Syllabus currently lists these terms (the public search index only carries current-term documents):\n${lines
-    .slice(0, 10)
-    .join("\n")}`;
+  return syllabusTermsCache.getOrLoad(
+    "terms",
+    SYLLABUS_CACHE_TTL_MS,
+    async () => {
+      const outcome = await fetchSyllabusEndpoint(`${BASE}/api2/term`);
+      if (outcome.kind !== "ok") return "";
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(outcome.body);
+      } catch {
+        return "";
+      }
+      const root = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+      const rows = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(root.items)
+          ? root.items
+          : Array.isArray(root.terms)
+            ? root.terms
+            : [];
+      if (!rows.length) return "";
+      const lines: string[] = [];
+      for (const row of rows) {
+        if (!row || typeof row !== "object") continue;
+        const rec = row as Record<string, unknown>;
+        const name = cleanText(rec.name ?? rec.term_name ?? rec.title ?? "", 80);
+        if (!name) continue;
+        const published = rec.is_published === true || rec.published === true;
+        const start = cleanText(rec.start_date ?? rec.start ?? "", 40);
+        const end = cleanText(rec.end_date ?? rec.end ?? "", 40);
+        const dates = [start, end].filter(Boolean).join(" to ");
+        lines.push(`- ${name}${published ? "" : " (not published)"}${dates ? ` — ${dates}` : ""}`);
+      }
+      if (!lines.length) return "";
+      return `Simple Syllabus currently lists these terms (the public search index only carries current-term documents):\n${lines
+        .slice(0, 10)
+        .join("\n")}`;
+    },
+    { shouldCache: (val) => Boolean(val) },
+  );
 }
 
 async function fetchSyllabusDetail(summary: SyllabusSummary): Promise<SyllabusDetail> {
   const idOrCode = summary.code ?? summary.id;
   if (!idOrCode) return summary;
 
+  const cached = syllabusPublicDetailCache.get(`detail:${idOrCode}`);
+  if (cached.hit) return { ...summary, ...cached.value };
+
   const detailUrl = `${BASE}/api2/doc-full-page-get?code=${encodeURIComponent(idOrCode)}`;
   const outcome = await fetchSyllabusEndpoint(detailUrl);
 
   if (outcome.kind === "ok") {
     const detail = parseSyllabusDetail(outcome.body, summary);
-    if (syllabusDetailHasBody(detail)) return detail;
+    if (syllabusDetailHasBody(detail)) {
+      syllabusPublicDetailCache.set(`detail:${idOrCode}`, detail, SYLLABUS_CACHE_TTL_MS);
+      return detail;
+    }
   }
   if (outcome.kind === "blocked") {
     return { ...summary, blocked: outcome.info };
@@ -717,6 +766,7 @@ async function fetchSyllabusDetail(summary: SyllabusSummary): Promise<SyllabusDe
     return summary;
   }
 
+  // Entra-authenticated fallback — intentionally NEVER stored in syllabusPublicDetailCache.
   if (getServiceSession("syllabus")) {
     try {
       const authRes = await authenticatedFetch(SYLLABUS_CONFIG, detailUrl, {

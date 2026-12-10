@@ -16,6 +16,7 @@ import {
   fetchBannerCourseSections,
   fetchBannerSectionRestrictions,
   formatBannerMeeting,
+  invalidateBannerAvailabilityCache,
   runWithEntraHandling,
 } from "./banner.js";
 import {
@@ -1256,6 +1257,7 @@ export function registerUnitimeWrite(server: McpServer): void {
         );
 
         invalidateUnitimeCache(plan.termCode);
+        invalidateBannerAvailabilityCache(plan.termCode);
         const out = [
           `UniTime CRF Submitted — ${result.afterParsed.session || plan.termCode} · ${campusNowLabel()}`,
           ...(result.submitMessages.length
@@ -1684,6 +1686,7 @@ export function registerUnitimeWrite(server: McpServer): void {
         );
 
         invalidateUnitimeCache(plan.termCode);
+        invalidateBannerAvailabilityCache(plan.termCode);
         const out = [
           `UniTime Schedule Submitted — ${result.session || plan.termCode} · ${campusNowLabel()}`,
           `Confirmed Classes (${result.classes.length}):`,

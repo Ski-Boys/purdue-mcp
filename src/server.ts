@@ -79,6 +79,97 @@ export const INSTRUCTIONS = [
   "data is out of scope. Dates default to the current day in the campus timezone (America/Indiana/Indianapolis).",
 ].join("\n");
 
+type ToolConfig = {
+  title?: string;
+  description?: string;
+  inputSchema?: unknown;
+  outputSchema?: unknown;
+  annotations?: Record<string, unknown>;
+  _meta?: Record<string, unknown>;
+};
+
+type ToolCallback = (args: any, extra: any) => Promise<any>;
+
+interface CachedToolDescriptor {
+  name: string;
+  config: ToolConfig;
+  cb: ToolCallback;
+}
+
+let cachedDescriptors: CachedToolDescriptor[] | null = null;
+
+function getToolDescriptors(): readonly CachedToolDescriptor[] {
+  if (cachedDescriptors) return cachedDescriptors;
+
+  const descriptors: CachedToolDescriptor[] = [];
+  const collector = {
+    registerTool(name: string, config: ToolConfig, cb: ToolCallback) {
+      const mergedAnnotations = {
+        ...DEFAULT_TOOL_ANNOTATIONS,
+        ...config.annotations,
+      };
+      const wrappedCb: ToolCallback = (args, extra) =>
+        withSpan(
+          "mcp.tool",
+          {
+            kind: SPAN_KIND_INTERNAL,
+            attributes: {
+              "mcp.tool.name": name,
+              "mcp.tool.read_only": mergedAnnotations.readOnlyHint ?? true,
+            },
+          },
+          async (span) => {
+            const res = await cb(args, extra);
+            if (res && typeof res === "object" && "isError" in res) {
+              span.setAttribute("mcp.tool.is_error", Boolean((res as { isError?: boolean }).isError));
+              if ((res as { isError?: boolean }).isError) span.setError("tool returned isError");
+            }
+            return res;
+          },
+        );
+
+      descriptors.push({
+        name,
+        config: {
+          ...config,
+          annotations: mergedAnnotations,
+        },
+        cb: wrappedCb,
+      });
+    },
+  } as unknown as McpServer;
+
+  registerDining(collector);
+  registerCourses(collector);
+  registerExamTools(collector);
+  registerEvents(collector);
+  registerBoilerLink(collector);
+  registerHuddle(collector);
+  registerWeather(collector);
+  registerRecreation(collector);
+  registerLibraries(collector);
+  registerAthletics(collector);
+  registerNews(collector);
+  registerTransit(collector);
+  registerBanner(collector);
+  registerCommunity(collector);
+  registerSyllabus(collector);
+  registerCourseInsights(collector);
+  registerItStatus(collector);
+  registerSpaces(collector);
+  registerGrades(collector);
+  registerCampus(collector);
+  registerUnitime(collector);
+  registerStudentProfile(collector);
+  registerSchedulePlanner(collector);
+  registerUnitimeWrite(collector);
+  registerBoilerClasses(collector);
+  registerRateMyProfessors(collector);
+
+  cachedDescriptors = descriptors;
+  return cachedDescriptors;
+}
+
 /** One fully-registered server. Callers own the transport. */
 export function createServer(): McpServer {
   const server = new McpServer(
@@ -86,66 +177,43 @@ export function createServer(): McpServer {
     { instructions: INSTRUCTIONS },
   );
 
-  // Default tools to read-only MCP ToolAnnotations while allowing guarded write tools
-  // (e.g. apply_course_requests / apply_schedule_change) to explicitly mark readOnlyHint: false.
-  const baseRegisterTool = server.registerTool.bind(server);
-  server.registerTool = ((name, config, cb) =>
-    baseRegisterTool(
-      name,
-      {
-        ...config,
-        annotations: {
-          ...DEFAULT_TOOL_ANNOTATIONS,
-          ...config.annotations,
-        },
-      },
-      (async (args: unknown, extra: unknown) =>
-        withSpan(
-          "mcp.tool",
-          {
-            kind: SPAN_KIND_INTERNAL,
-            attributes: {
-              "mcp.tool.name": name,
-              "mcp.tool.read_only": config.annotations?.readOnlyHint ?? true,
-            },
-          },
-          async (span) => {
-            const res = await (cb as (a: unknown, e: unknown) => Promise<{ isError?: boolean }>)(args, extra);
-            if (res && typeof res === "object" && "isError" in res) {
-              span.setAttribute("mcp.tool.is_error", Boolean(res.isError));
-              if (res.isError) span.setError("tool returned isError");
-            }
-            return res;
-          },
-        )) as typeof cb,
-    )) as typeof server.registerTool;
-
-  registerDining(server);
-  registerCourses(server);
-  registerExamTools(server);
-  registerEvents(server);
-  registerBoilerLink(server);
-  registerHuddle(server);
-  registerWeather(server);
-  registerRecreation(server);
-  registerLibraries(server);
-  registerAthletics(server);
-  registerNews(server);
-  registerTransit(server);
-  registerBanner(server);
-  registerCommunity(server);
-  registerSyllabus(server);
-  registerCourseInsights(server);
-  registerItStatus(server);
-  registerSpaces(server);
-  registerGrades(server);
-  registerCampus(server);
-  registerUnitime(server);
-  registerStudentProfile(server);
-  registerSchedulePlanner(server);
-  registerUnitimeWrite(server);
-  registerBoilerClasses(server);
-  registerRateMyProfessors(server);
+  for (const d of getToolDescriptors()) {
+    server.registerTool(d.name, d.config as never, d.cb as never);
+  }
 
   return server;
+}
+
+const HTTP_SERVER_POOL_SIZE = 4;
+const idleHttpServerPool: McpServer[] = [];
+let replenishScheduled = false;
+
+function schedulePoolReplenish(): void {
+  if (replenishScheduled || idleHttpServerPool.length >= HTTP_SERVER_POOL_SIZE) return;
+  replenishScheduled = true;
+  const timer = setImmediate(() => {
+    replenishScheduled = false;
+    while (idleHttpServerPool.length < HTTP_SERVER_POOL_SIZE) {
+      idleHttpServerPool.push(createServer());
+    }
+  });
+  timer.unref?.();
+}
+
+/** Pre-warm idle disconnected `McpServer` instances for stateless HTTP requests. */
+export function prewarmHttpMcpServerPool(count = HTTP_SERVER_POOL_SIZE): void {
+  const target = Math.max(0, Math.min(count, HTTP_SERVER_POOL_SIZE));
+  while (idleHttpServerPool.length < target) {
+    idleHttpServerPool.push(createServer());
+  }
+}
+
+/**
+ * Acquire a fresh, never-connected `McpServer` for 1:1 binding with a single HTTP
+ * `StreamableHTTPServerTransport`. Returned servers are never reused after close.
+ */
+export function acquireHttpMcpServer(): McpServer {
+  const pooled = idleHttpServerPool.pop();
+  schedulePoolReplenish();
+  return pooled ?? createServer();
 }

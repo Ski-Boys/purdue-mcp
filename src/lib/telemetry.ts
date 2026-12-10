@@ -44,6 +44,11 @@ export interface SpanContext {
   spanId: string;
 }
 
+interface ActiveSpanContext extends SpanContext {
+  setAttribute: (key: string, value: unknown) => void;
+  getAttribute: (key: string) => unknown;
+}
+
 export interface RecordedSpan {
   traceId: string;
   spanId: string;
@@ -57,7 +62,31 @@ export interface RecordedSpan {
   statusMessage?: string;
 }
 
-const spanStorage = new AsyncLocalStorage<SpanContext>();
+const spanStorage = new AsyncLocalStorage<ActiveSpanContext>();
+
+export function setActiveSpanAttribute(key: string, value: unknown): void {
+  spanStorage.getStore()?.setAttribute(key, value);
+}
+
+export function recordCacheOutcome(hit: boolean): void {
+  const store = spanStorage.getStore();
+  if (!store) return;
+  if (!hit) {
+    store.setAttribute("cache.hit", false);
+  } else if (store.getAttribute("cache.hit") === undefined) {
+    store.setAttribute("cache.hit", true);
+  }
+}
+
+export function recordTransportMode(mode: "direct" | "browser"): void {
+  const store = spanStorage.getStore();
+  if (!store) return;
+  if (mode === "browser") {
+    store.setAttribute("transport.mode", "browser");
+  } else if (store.getAttribute("transport.mode") !== "browser") {
+    store.setAttribute("transport.mode", "direct");
+  }
+}
 
 function cleanEnv(raw: string | undefined, fallback = ""): string {
   const t = raw?.trim() ?? "";
@@ -345,13 +374,23 @@ export async function withSpan<T>(
     setAttribute(key: string, value: unknown) {
       attrs[key] = value;
     },
+    getAttribute(key: string): unknown {
+      return attrs[key];
+    },
     setError(message: string) {
       statusCode = STATUS_ERROR;
       statusMessage = message;
     },
   };
 
-  return spanStorage.run({ traceId, spanId }, async () => {
+  return spanStorage.run(
+    {
+      traceId,
+      spanId,
+      setAttribute: handle.setAttribute,
+      getAttribute: handle.getAttribute,
+    },
+    async () => {
     try {
       return await fn(handle);
     } catch (err) {

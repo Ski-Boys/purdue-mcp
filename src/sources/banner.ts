@@ -5,8 +5,8 @@ import {
   EntraAuthRequiredError,
   type EntraServiceConfig,
 } from "../lib/entra-auth.js";
-import { browserFetch } from "../lib/browser.js";
-import { getJSON, stripHtml } from "../lib/http.js";
+import { directFetch, getJSON, PublicCookieJar, stripHtml } from "../lib/http.js";
+import { TtlCache } from "../lib/ttl-cache.js";
 import { text, type ToolResult } from "../lib/result.js";
 import { campusNowLabel, campusToday, prettyTime } from "../lib/time.js";
 import { fetchStudentProfileData, formatClockHhmm, type StudentProfileInput } from "./student-profile.js";
@@ -946,44 +946,101 @@ function createBannerLock() {
   };
 }
 
-const withBannerLock = createBannerLock();
 const withBannerAuthLock = createBannerLock();
 
-// Lightweight public Banner 9 session jar for class search (no Entra login required).
-let publicBannerCookie = "";
+const BANNER_TERMS_TTL_MS = 60 * 60_000; // 1h
+const BANNER_AVAILABILITY_TTL_MS = 45_000; // 45s
+const BANNER_FRAGMENT_TTL_MS = 2 * 60 * 60_000; // 2h
+const BANNER_TERM_JAR_TTL_MS = 10 * 60_000; // 10m
 
-function captureSetCookies(res: Response): void {
-  const getSetCookie = (res.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie;
-  const rawList = typeof getSetCookie === "function" ? getSetCookie.call(res.headers) : [];
-  const merged = new Map<string, string>();
-  for (const part of publicBannerCookie.split(/;\s*/).filter(Boolean)) {
-    const eq = part.indexOf("=");
-    if (eq > 0) merged.set(part.slice(0, eq), part.slice(eq + 1));
-  }
-  for (const line of rawList) {
-    const pair = line.split(";", 1)[0]?.trim();
-    const eq = pair?.indexOf("=") ?? -1;
-    if (pair && eq > 0) merged.set(pair.slice(0, eq), pair.slice(eq + 1));
-  }
-  publicBannerCookie = [...merged.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+interface BannerTermJar {
+  jar: PublicCookieJar;
+  selectedAt: number;
+  inFlightSelect: Promise<PublicCookieJar> | null;
 }
 
-async function publicBannerFetch(path: string, init: RequestInit = {}): Promise<Response> {
-  const headers = new Headers(init.headers);
-  if (publicBannerCookie) headers.set("Cookie", publicBannerCookie);
-  const res = await browserFetch(`${BASE}/${path}`, {
+const termsCookieJar = new PublicCookieJar();
+const termJars = new Map<string, BannerTermJar>();
+
+const bannerTermsCache = new TtlCache<BannerTerm[]>({ maxEntries: 4 });
+const bannerAvailabilityCache = new TtlCache<{
+  term: BannerTerm;
+  sections: BannerSection[];
+  totalCount: number;
+}>({ maxEntries: 256 });
+const bannerFragmentCache = new TtlCache<string>({ maxEntries: 512 });
+
+function normalizeBannerTermCodeHint(hint: string): string | null {
+  const raw = hint.trim();
+  if (/^\d{6}$/.test(raw)) return raw;
+  const unitimeMatch = /^(Spring|Fall|Summer|Winter)(\d{4})(?:PWL|PIN|[A-Z0-9]+)?$/i.exec(raw);
+  if (unitimeMatch) {
+    const season = unitimeMatch[1].toLowerCase();
+    const year = Number(unitimeMatch[2]);
+    if (season === "fall") return `${year + 1}10`;
+    if (season === "winter") return `${year + 1}13`;
+    if (season === "spring") return `${year}20`;
+    return `${year}30`;
+  }
+  return null;
+}
+
+/**
+ * Invalidate cached `course_availability` entries (e.g. immediately after UniTime
+ * `apply_course_requests` or `apply_schedule_change` mutates registration).
+ */
+export function invalidateBannerAvailabilityCache(termHint?: string): number {
+  if (!termHint?.trim()) {
+    return bannerAvailabilityCache.invalidatePrefix("avail:");
+  }
+  const code = normalizeBannerTermCodeHint(termHint);
+  if (code) {
+    return bannerAvailabilityCache.invalidatePrefix(`avail:${code}:`);
+  }
+  return bannerAvailabilityCache.invalidatePrefix("avail:");
+}
+
+/** Clear all public Banner caches and term cookie jars (for tests). */
+export function clearBannerPublicCaches(): void {
+  bannerTermsCache.clear();
+  bannerAvailabilityCache.clear();
+  bannerFragmentCache.clear();
+  termsCookieJar.clear();
+  termJars.clear();
+}
+
+function getOrCreateTermJar(termCode: string): BannerTermJar {
+  let entry = termJars.get(termCode);
+  if (!entry) {
+    entry = { jar: new PublicCookieJar(), selectedAt: 0, inFlightSelect: null };
+    termJars.set(termCode, entry);
+  }
+  return entry;
+}
+
+async function publicBannerFetch(
+  path: string,
+  init: RequestInit = {},
+  cookieJar: PublicCookieJar = termsCookieJar,
+): Promise<Response> {
+  return directFetch(`${BASE}/${path}`, {
     ...init,
-    headers,
+    cookieJar,
     timeoutMs: 30_000,
   });
-  captureSetCookies(res);
-  return res;
 }
 
-async function publicBannerGetJson<T = unknown>(path: string): Promise<T> {
-  const res = await publicBannerFetch(path, {
-    headers: { Accept: "application/json, text/javascript, */*; q=0.01" },
-  });
+async function publicBannerGetJson<T = unknown>(
+  path: string,
+  cookieJar: PublicCookieJar = termsCookieJar,
+): Promise<T> {
+  const res = await publicBannerFetch(
+    path,
+    {
+      headers: { Accept: "application/json, text/javascript, */*; q=0.01" },
+    },
+    cookieJar,
+  );
   const body = await res.text();
   if (!res.ok) throw new Error(`Banner returned ${res.status} for ${path}`);
   try {
@@ -993,23 +1050,39 @@ async function publicBannerGetJson<T = unknown>(path: string): Promise<T> {
   }
 }
 
-async function publicBannerPostForm(path: string, params: Record<string, string>): Promise<Response> {
+async function publicBannerPostForm(
+  path: string,
+  params: Record<string, string>,
+  cookieJar: PublicCookieJar = termsCookieJar,
+): Promise<Response> {
   const form = new URLSearchParams(params);
-  return publicBannerFetch(path, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-      Accept: "application/json, text/html, */*; q=0.01",
+  return publicBannerFetch(
+    path,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        Accept: "application/json, text/html, */*; q=0.01",
+      },
+      body: form.toString(),
     },
-    body: form.toString(),
-  });
+    cookieJar,
+  );
 }
 
 async function fetchBannerTerms(): Promise<BannerTerm[]> {
-  const data = await publicBannerGetJson<unknown>(
-    "classSearch/getTerms?searchTerm=&offset=1&max=20",
+  return bannerTermsCache.getOrLoad(
+    "terms",
+    BANNER_TERMS_TTL_MS,
+    async () => {
+      const data = await publicBannerGetJson<unknown>(
+        "classSearch/getTerms?searchTerm=&offset=1&max=20",
+        termsCookieJar,
+      );
+      return parseBannerTerms(data);
+    },
+    { shouldCache: (terms) => terms.length > 0 },
   );
-  return parseBannerTerms(data);
 }
 
 async function fetchPurdueIoTermsSafe(): Promise<PurdueIoTerm[]> {
@@ -1036,25 +1109,119 @@ export async function resolveBannerTermForTool(
   return resolveTerm(input);
 }
 
-async function selectSearchTerm(termCode: string): Promise<void> {
-  const res = await publicBannerPostForm("term/search?mode=search", { term: termCode });
-  if (!res.ok) {
-    throw new Error(`Banner returned ${res.status} selecting search term ${termCode}`);
+async function ensureTermJar(termCode: string, forceRefresh = false): Promise<PublicCookieJar> {
+  const entry = getOrCreateTermJar(termCode);
+  if (
+    !forceRefresh &&
+    entry.selectedAt > 0 &&
+    Date.now() - entry.selectedAt < BANNER_TERM_JAR_TTL_MS &&
+    entry.jar.size > 0
+  ) {
+    return entry.jar;
   }
-  await publicBannerPostForm("classSearch/resetDataForm", {}).catch(() => undefined);
+
+  if (entry.inFlightSelect && !forceRefresh) {
+    return entry.inFlightSelect;
+  }
+
+  const work = (async () => {
+    if (forceRefresh) {
+      entry.jar.clear();
+      entry.selectedAt = 0;
+    }
+    const res = await publicBannerPostForm(
+      "term/search?mode=search",
+      { term: termCode },
+      entry.jar,
+    );
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`Banner returned ${res.status} selecting search term ${termCode}`);
+    }
+    await res.body?.cancel().catch(() => {});
+    await publicBannerPostForm("classSearch/resetDataForm", {}, entry.jar)
+      .then((r) => r.body?.cancel().catch(() => {}))
+      .catch(() => undefined);
+    entry.selectedAt = Date.now();
+    return entry.jar;
+  })().finally(() => {
+    if (entry.inFlightSelect === work) {
+      entry.inFlightSelect = null;
+    }
+  });
+
+  entry.inFlightSelect = work;
+  return work;
 }
 
-async function fetchSectionDetailHtml(
+async function runWithTermJar<T>(
+  termCode: string,
+  fn: (jar: PublicCookieJar) => Promise<{ retryAuth?: boolean; value: T }>,
+): Promise<T> {
+  let jar = await ensureTermJar(termCode);
+  const first = await fn(jar);
+  if (!first.retryAuth) return first.value;
+  jar = await ensureTermJar(termCode, true);
+  const second = await fn(jar);
+  return second.value;
+}
+
+async function fetchSectionDetailHtmlLive(
   endpoint: string,
   termCode: string,
   crn: string,
 ): Promise<string> {
-  const res = await publicBannerPostForm(`searchResults/${endpoint}`, {
-    term: termCode,
-    courseReferenceNumber: crn,
+  return runWithTermJar(termCode, async (jar) => {
+    const res = await publicBannerPostForm(
+      `searchResults/${endpoint}`,
+      {
+        term: termCode,
+        courseReferenceNumber: crn,
+      },
+      jar,
+    );
+    if (res.status === 401 || res.status === 403) {
+      await res.body?.cancel().catch(() => {});
+      return { retryAuth: true, value: "" };
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return { value: "" };
+    }
+    return { value: await res.text() };
   });
-  if (!res.ok) return "";
-  return res.text();
+}
+
+async function fetchCachedSectionFragment(
+  endpoint: "getSectionPrerequisites" | "getRestrictions" | "getCourseDescription",
+  termCode: string,
+  crn: string,
+): Promise<string> {
+  const cleanCrn = crn.trim();
+  const key = `frag:${endpoint}:${termCode}:${cleanCrn}`;
+  return bannerFragmentCache
+    .getOrLoad(key, BANNER_FRAGMENT_TTL_MS, async () =>
+      runWithTermJar(termCode, async (jar) => {
+        const res = await publicBannerPostForm(
+          `searchResults/${endpoint}`,
+          {
+            term: termCode,
+            courseReferenceNumber: cleanCrn,
+          },
+          jar,
+        );
+        if (res.status === 401 || res.status === 403) {
+          await res.body?.cancel().catch(() => {});
+          return { retryAuth: true, value: "" };
+        }
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => {});
+          throw new Error(`Banner returned ${res.status} for ${endpoint}`);
+        }
+        return { value: await res.text() };
+      }),
+    )
+    .catch(() => "");
 }
 
 /** Fetch live Banner 9 sections for a subject/course/term (reused by availability and planner). */
@@ -1070,27 +1237,56 @@ export async function fetchBannerCourseSections(
   }
   const subj = subject.trim().toUpperCase();
   const num = padCourseNumber(number);
-  const resp = await withBannerLock(async () => {
-    await selectSearchTerm(t.code);
-    const qs = new URLSearchParams({
-      txt_subject: subj,
-      txt_courseNumber: num,
-      txt_term: t.code,
-      startDatepicker: "",
-      endDatepicker: "",
-      pageOffset: "0",
-      pageMaxSize: String(Math.max(pageSize, 60)),
-      sortColumn: "subjectDescription",
-      sortDirection: "asc",
-    });
-    return publicBannerGetJson<BannerSearchResponse>(`searchResults/searchResults?${qs}`);
-  });
-  const sections = resp.data ?? [];
-  return {
-    term: t,
-    sections,
-    totalCount: resp.totalCount ?? sections.length,
-  };
+  const maxSize = Math.max(pageSize, 60);
+  const cacheKey = `avail:${t.code}:${subj}:${num}:${maxSize}`;
+
+  return bannerAvailabilityCache.getOrLoad(
+    cacheKey,
+    BANNER_AVAILABILITY_TTL_MS,
+    async () => {
+      const resp = await runWithTermJar(t.code, async (jar) => {
+        const qs = new URLSearchParams({
+          txt_subject: subj,
+          txt_courseNumber: num,
+          txt_term: t.code,
+          startDatepicker: "",
+          endDatepicker: "",
+          pageOffset: "0",
+          pageMaxSize: String(maxSize),
+          sortColumn: "subjectDescription",
+          sortDirection: "asc",
+        });
+        const res = await publicBannerFetch(
+          `searchResults/searchResults?${qs}`,
+          { headers: { Accept: "application/json, text/javascript, */*; q=0.01" } },
+          jar,
+        );
+        if (res.status === 401 || res.status === 403) {
+          await res.body?.cancel().catch(() => {});
+          return { retryAuth: true, value: {} as BannerSearchResponse };
+        }
+        const body = await res.text();
+        if (!res.ok) throw new Error(`Banner returned ${res.status} for searchResults/searchResults`);
+        let parsed: BannerSearchResponse;
+        try {
+          parsed = JSON.parse(body) as BannerSearchResponse;
+        } catch {
+          throw new Error("Banner returned non-JSON response for searchResults/searchResults");
+        }
+        if (parsed.success === false) {
+          return { retryAuth: true, value: parsed };
+        }
+        return { value: parsed };
+      });
+
+      const sections = resp.data ?? [];
+      return {
+        term: t,
+        sections,
+        totalCount: resp.totalCount ?? sections.length,
+      };
+    },
+  );
 }
 
 /** Fetch prerequisites and restrictions text for a specific Banner CRN. */
@@ -1100,8 +1296,8 @@ export async function fetchBannerSectionRestrictions(
 ): Promise<{ prerequisites: string; restrictions: string }> {
   const cleanCrn = crn.trim();
   const [prereqHtml, restrictHtml] = await Promise.all([
-    fetchSectionDetailHtml("getSectionPrerequisites", termCode, cleanCrn),
-    fetchSectionDetailHtml("getRestrictions", termCode, cleanCrn),
+    fetchCachedSectionFragment("getSectionPrerequisites", termCode, cleanCrn),
+    fetchCachedSectionFragment("getRestrictions", termCode, cleanCrn),
   ]);
   return {
     prerequisites: cleanBannerHtml(prereqHtml, 1200),
@@ -1222,28 +1418,47 @@ export function registerBanner(server: McpServer) {
         if (!t) return text(`Unknown term "${term ?? ""}". Call banner_terms.`, true);
 
         const cleanCrn = crn.trim();
-        const matched = await withBannerLock(async () => {
-          await selectSearchTerm(t.code);
-          const qs = new URLSearchParams({
-            txt_term: t.code,
-            txt_courseReferenceNumber: cleanCrn,
-            pageOffset: "0",
-            pageMaxSize: "10",
-            sortColumn: "subjectDescription",
-            sortDirection: "asc",
-          });
-          const res = await publicBannerGetJson<BannerSearchResponse>(`searchResults/searchResults?${qs}`);
-          return (res.data ?? []).find((s) => s.courseReferenceNumber === cleanCrn) ?? null;
-        });
-
-        const [prereqHtml, restrictHtml, descHtml, enrollHtml] = await Promise.all([
-          fetchSectionDetailHtml("getSectionPrerequisites", t.code, cleanCrn),
-          fetchSectionDetailHtml("getRestrictions", t.code, cleanCrn),
-          fetchSectionDetailHtml("getCourseDescription", t.code, cleanCrn),
-          matched
-            ? Promise.resolve("")
-            : fetchSectionDetailHtml("getEnrollmentInfo", t.code, cleanCrn),
+        const [matched, prereqHtml, restrictHtml, descHtml] = await Promise.all([
+          runWithTermJar(t.code, async (jar) => {
+            const qs = new URLSearchParams({
+              txt_term: t.code,
+              txt_courseReferenceNumber: cleanCrn,
+              pageOffset: "0",
+              pageMaxSize: "10",
+              sortColumn: "subjectDescription",
+              sortDirection: "asc",
+            });
+            const res = await publicBannerFetch(
+              `searchResults/searchResults?${qs}`,
+              { headers: { Accept: "application/json, text/javascript, */*; q=0.01" } },
+              jar,
+            );
+            if (res.status === 401 || res.status === 403) {
+              await res.body?.cancel().catch(() => {});
+              return { retryAuth: true, value: null };
+            }
+            const body = await res.text();
+            if (!res.ok) throw new Error(`Banner returned ${res.status} for searchResults/searchResults`);
+            let parsed: BannerSearchResponse;
+            try {
+              parsed = JSON.parse(body) as BannerSearchResponse;
+            } catch {
+              throw new Error("Banner returned non-JSON response for searchResults/searchResults");
+            }
+            if (parsed.success === false) {
+              return { retryAuth: true, value: null };
+            }
+            const found = (parsed.data ?? []).find((s) => s.courseReferenceNumber === cleanCrn) ?? null;
+            return { value: found };
+          }),
+          fetchCachedSectionFragment("getSectionPrerequisites", t.code, cleanCrn),
+          fetchCachedSectionFragment("getRestrictions", t.code, cleanCrn),
+          fetchCachedSectionFragment("getCourseDescription", t.code, cleanCrn),
         ]);
+
+        const enrollHtml = matched
+          ? ""
+          : await fetchSectionDetailHtmlLive("getEnrollmentInfo", t.code, cleanCrn);
 
         const prerequisites = cleanBannerHtml(prereqHtml, 1200);
         const restrictions = cleanBannerHtml(restrictHtml, 1200);

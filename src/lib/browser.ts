@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { homedir, userInfo } from "node:os";
 import { binaryInfo } from "cloakbrowser";
 import type { Browser, BrowserContext, Cookie, ElementHandle, Page } from "playwright-core";
+import { recordTransportMode } from "./telemetry.js";
 
 export type { BrowserContext, Cookie, ElementHandle, Page };
 
@@ -756,6 +757,10 @@ async function browserFetchOnce(
   }
 }
 
+export function isBrowserBackendAvailable(env: NodeJS.ProcessEnv = process.env): boolean {
+  return resolveBrowserBackend(env).mode !== "none";
+}
+
 /**
  * Execute an outbound HTTP request inside a real CloakBrowser Chromium page,
  * returning both a standard Web `Response` and redirect metadata.
@@ -764,6 +769,7 @@ export async function browserFetchWithMeta(
   url: string,
   init: BrowserFetchInit = {},
 ): Promise<BrowserFetchResult> {
+  recordTransportMode("browser");
   return withFetchSlot(async () => {
     try {
       return await browserFetchOnce(url, init);

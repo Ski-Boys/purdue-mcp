@@ -4,6 +4,7 @@ import { getJSON, qs } from "../lib/http.js";
 import { text, type ToolResult } from "../lib/result.js";
 
 const BASE = "https://www.boilergrades.com/api";
+const GRADES_CACHE_TTL_MS = 6 * 60 * 60_000; // 6h
 
 const GRADE_POINTS: Array<[keyof BoilerGradesRow, string, number]> = [
   ["a_plus", "A+", 4.0],
@@ -336,7 +337,7 @@ export async function fetchBoilerGradesByCourse(
   try {
     const rows = await getJSON<BoilerGradesRow[]>(
       `${BASE}/grades${qs({ course: normalized })}`,
-      { ttlMs: 10 * 60_000 },
+      { ttlMs: GRADES_CACHE_TTL_MS },
     );
     const grouped = new Map<string, BoilerGradesRow[]>();
     for (const row of rows) {
@@ -402,7 +403,7 @@ export function registerGrades(server: McpServer) {
         }
         let rows = await getJSON<BoilerGradesRow[]>(
           `${BASE}/grades${qs({ course: normalized })}`,
-          { ttlMs: 10 * 60_000 },
+          { ttlMs: GRADES_CACHE_TTL_MS },
         );
         if (instructor?.trim()) {
           const iLower = instructor.trim().toLowerCase();
@@ -427,7 +428,7 @@ export function registerGrades(server: McpServer) {
 
       const queryName = instructor!.trim();
       const indexes = await getJSON<Array<string | null>>(`${BASE}/indexes`, {
-        ttlMs: 6 * 60 * 60_000,
+        ttlMs: GRADES_CACHE_TTL_MS,
       });
       const { exact, matches } = matchInstructorIndex(queryName, indexes);
       if (!matches.length) {
@@ -437,7 +438,7 @@ export function registerGrades(server: McpServer) {
       const chosen = exact ?? matches[0];
       const rows = await getJSON<BoilerGradesRow[]>(
         `${BASE}/grades${qs({ instructor: chosen })}`,
-        { ttlMs: 10 * 60_000 },
+        { ttlMs: GRADES_CACHE_TTL_MS },
       );
       const others = matches.filter((m) => m !== chosen);
       const note =
