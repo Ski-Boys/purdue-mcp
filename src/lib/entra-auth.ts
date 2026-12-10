@@ -23,6 +23,7 @@ import {
   type StoredCookie,
 } from "./entra-store.js";
 import { currentTotpStep, generateTotp, normalizeTotpEnrollment, secondsUntilFreshCode } from "./totp.js";
+import { recordCacheOutcome } from "./telemetry.js";
 
 export type EntraServiceId = "banner" | "syllabus" | "unitime" | "selfservice";
 
@@ -1530,6 +1531,7 @@ export async function authenticatedFetch(
   url: string,
   init: RequestInit & { timeoutMs?: number } = {},
 ): Promise<Response> {
+  recordCacheOutcome(false);
   const session = await ensureServiceSession(config);
   const first = await fetchWithSessionRedirects(config, url, session, init);
   if (!first.authChallenge) {

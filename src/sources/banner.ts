@@ -6,6 +6,7 @@ import {
   type EntraServiceConfig,
 } from "../lib/entra-auth.js";
 import { directFetch, getJSON, PublicCookieJar, stripHtml } from "../lib/http.js";
+import { recordCacheOutcome } from "../lib/telemetry.js";
 import { TtlCache } from "../lib/ttl-cache.js";
 import { text, type ToolResult } from "../lib/result.js";
 import { campusNowLabel, campusToday, prettyTime } from "../lib/time.js";
@@ -1418,6 +1419,7 @@ export function registerBanner(server: McpServer) {
         if (!t) return text(`Unknown term "${term ?? ""}". Call banner_terms.`, true);
 
         const cleanCrn = crn.trim();
+        recordCacheOutcome(false);
         const [matched, prereqHtml, restrictHtml, descHtml] = await Promise.all([
           runWithTermJar(t.code, async (jar) => {
             const qs = new URLSearchParams({
