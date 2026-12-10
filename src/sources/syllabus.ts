@@ -447,6 +447,7 @@ interface SyllabusSearchResult {
   campusCounts: Partial<Record<CampusTag, number>>;
   termCounts: Record<string, number>;
   blocked?: SyllabusBlockInfo;
+  hadError?: boolean;
   campusScoped: boolean;
 }
 
@@ -501,7 +502,7 @@ async function searchSyllabi(input: SyllabusSearchInput): Promise<SyllabusSearch
         pageSize,
       }),
     {
-      shouldCache: (res) => !res.blocked && res.pagesFetched > 0,
+      shouldCache: (res) => !res.blocked && !res.hadError && res.pagesFetched > 0,
     },
   );
 }
@@ -555,6 +556,7 @@ async function searchSyllabiUncached(input: SyllabusSearchInput): Promise<Syllab
   let last: { pool: SyllabusSummary[]; scoped: boolean; total?: number } | undefined;
   let pagesFetched = 0;
   let blocked: SyllabusBlockInfo | undefined;
+  let hadError = false;
 
   for (const attempt of attempts) {
     const pool: SyllabusSummary[] = [];
@@ -566,6 +568,10 @@ async function searchSyllabiUncached(input: SyllabusSearchInput): Promise<Syllab
       const outcome = await fetchSyllabusEndpoint(syllabusSearchUrl(attempt.params, page, pageSize));
       if (outcome.kind === "blocked") {
         attemptBlocked = outcome.info;
+        break;
+      }
+      if (outcome.kind === "error") {
+        hadError = true;
         break;
       }
       if (outcome.kind !== "ok") break;
@@ -632,6 +638,7 @@ async function searchSyllabiUncached(input: SyllabusSearchInput): Promise<Syllab
     campusCounts,
     termCounts,
     blocked,
+    hadError,
     campusScoped: chosen?.scoped ?? false,
   };
 }

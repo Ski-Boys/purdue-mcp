@@ -21,6 +21,15 @@ const courseInsightsDocCache = new TtlCache<{ meta: string; extracted: string }>
   maxEntries: 128,
 });
 
+export function clearCourseInsightsCaches(): void {
+  courseInsightsCampusCache.clear();
+  courseInsightsInstructorCache.clear();
+  courseInsightsDocCache.clear();
+  idleCourseInsightsJars.length = 0;
+  readCourseInsightsJar.jar.clear();
+  readCourseInsightsJar.at = 0;
+}
+
 export type CourseInsightsCampus = "PWL" | "PIN" | "CEC" | "all";
 
 export interface CourseInsightsDoc {
@@ -599,9 +608,9 @@ interface SuggestInstructorEntry {
 }
 
 async function fetchInstructorSuggestions(query: string): Promise<SuggestInstructorEntry[]> {
-  const jar = await ensureCourseInsightsReadJar();
   const url = `${COURSE_INSIGHTS_BASE}/courseDocument/suggestInstructor?term=${encodeURIComponent(query)}`;
-  const res = await directFetch(url, {
+  let jar = await ensureCourseInsightsReadJar();
+  let res = await directFetch(url, {
     cookieJar: jar,
     headers: {
       "X-Requested-With": "XMLHttpRequest",
@@ -610,13 +619,34 @@ async function fetchInstructorSuggestions(query: string): Promise<SuggestInstruc
     },
     timeoutMs: 25_000,
   });
-  if (!res.ok) return [];
-  try {
-    const parsed = (await res.json()) as unknown;
-    return Array.isArray(parsed) ? (parsed as SuggestInstructorEntry[]) : [];
-  } catch {
-    return [];
+  if (res.status === 401 || res.status === 403) {
+    await res.body?.cancel().catch(() => {});
+    jar = await ensureCourseInsightsReadJar(true);
+    res = await directFetch(url, {
+      cookieJar: jar,
+      headers: {
+        "X-Requested-With": "XMLHttpRequest",
+        Accept: "application/json, */*",
+        "User-Agent": BROWSER_UA,
+      },
+      timeoutMs: 25_000,
+    });
   }
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`Course Insights suggestInstructor returned HTTP ${res.status}.`);
+  }
+  const body = await res.text();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    throw new Error(`Course Insights suggestInstructor returned non-JSON response: ${body.slice(0, 120)}`);
+  }
+  if (!Array.isArray(parsed)) {
+    throw new Error("Course Insights suggestInstructor returned unexpected JSON shape.");
+  }
+  return parsed as SuggestInstructorEntry[];
 }
 
 /**

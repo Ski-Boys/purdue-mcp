@@ -138,6 +138,12 @@ const rmpNodesCache = new TtlCache<RmpTeacherNode[]>({ maxEntries: MAX_CACHE_ENT
 const rmpTeacherCache = new TtlCache<RmpTeacherNode | null>({ maxEntries: MAX_CACHE_ENTRIES });
 const rmpSummaryCache = new TtlCache<RmpTeacherSummary | null>({ maxEntries: MAX_CACHE_ENTRIES });
 
+export function clearRmpCaches(): void {
+  rmpNodesCache.clear();
+  rmpTeacherCache.clear();
+  rmpSummaryCache.clear();
+}
+
 function tokenizeName(name: string): string[] {
   return name
     .toLowerCase()
@@ -259,53 +265,52 @@ async function rmpGraphql<T>(
 }
 
 async function searchViaBoilerClassesFallback(query: string): Promise<RmpTeacherNode[]> {
-  try {
-    const url = `${BC_RATINGS_BASE}/searchTeacher?name=${encodeURIComponent(query.trim())}&id=${encodeURIComponent(PURDUE_WL_SCHOOL_ID)}`;
-    const res = await directFetch(url, { timeoutMs: 8_000 });
-    if (!res.ok) return [];
-    const data = (await res.json()) as {
-      prof?: Array<{
-        id: string;
-        legacyId?: number;
-        firstName: string;
-        lastName: string;
-        department?: string;
-        avgRating?: number;
-        avgDifficulty?: number;
-        numRatings?: number;
-        wouldTakeAgainPercent?: number;
-      }>;
-    };
-    const hits = data.prof ?? [];
-    if (!hits.length) return [];
-    // Enrich top hit with getTeacher for detailed stats if avgRating missing.
-    const top = hits[0];
-    if (top && top.avgRating === undefined) {
-      const detailRes = await directFetch(
-        `${BC_RATINGS_BASE}/getTeacher?id=${encodeURIComponent(top.id)}`,
-        { timeoutMs: 8_000 },
-      ).catch(() => null);
-      if (detailRes?.ok) {
-        const detailJson = (await detailRes.json()) as { RMPrating?: RmpTeacherNode };
-        if (detailJson.RMPrating) {
-          return [detailJson.RMPrating];
-        }
+  const url = `${BC_RATINGS_BASE}/searchTeacher?name=${encodeURIComponent(query.trim())}&id=${encodeURIComponent(PURDUE_WL_SCHOOL_ID)}`;
+  const res = await directFetch(url, { timeoutMs: 8_000 });
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`BoilerClasses RMP fallback returned HTTP ${res.status}`);
+  }
+  const data = (await res.json()) as {
+    prof?: Array<{
+      id: string;
+      legacyId?: number;
+      firstName: string;
+      lastName: string;
+      department?: string;
+      avgRating?: number;
+      avgDifficulty?: number;
+      numRatings?: number;
+      wouldTakeAgainPercent?: number;
+    }>;
+  };
+  const hits = data.prof ?? [];
+  if (!hits.length) return [];
+  // Enrich top hit with getTeacher for detailed stats if avgRating missing.
+  const top = hits[0];
+  if (top && top.avgRating === undefined) {
+    const detailRes = await directFetch(
+      `${BC_RATINGS_BASE}/getTeacher?id=${encodeURIComponent(top.id)}`,
+      { timeoutMs: 8_000 },
+    ).catch(() => null);
+    if (detailRes?.ok) {
+      const detailJson = (await detailRes.json()) as { RMPrating?: RmpTeacherNode };
+      if (detailJson.RMPrating) {
+        return [detailJson.RMPrating];
       }
     }
-    return hits.map((h) => ({
-      id: h.id,
-      legacyId: h.legacyId ?? 0,
-      firstName: h.firstName,
-      lastName: h.lastName,
-      department: h.department ?? "",
-      avgRating: h.avgRating ?? 0,
-      avgDifficulty: h.avgDifficulty ?? 0,
-      numRatings: h.numRatings ?? 0,
-      wouldTakeAgainPercent: h.wouldTakeAgainPercent ?? -1,
-    }));
-  } catch {
-    return [];
   }
+  return hits.map((h) => ({
+    id: h.id,
+    legacyId: h.legacyId ?? 0,
+    firstName: h.firstName,
+    lastName: h.lastName,
+    department: h.department ?? "",
+    avgRating: h.avgRating ?? 0,
+    avgDifficulty: h.avgDifficulty ?? 0,
+    numRatings: h.numRatings ?? 0,
+    wouldTakeAgainPercent: h.wouldTakeAgainPercent ?? -1,
+  }));
 }
 
 async function searchPurdueTeachersRaw(
@@ -357,11 +362,11 @@ export async function fetchPurdueRmpProfessor(
   const clean = instructorName.trim();
   if (!clean) return null;
   const cacheKey = `summary:${clean.toLowerCase()}`;
-  return rmpSummaryCache.getOrLoad(
-    cacheKey,
-    FOUND_CACHE_TTL_MS,
-    async () => {
-      try {
+  try {
+    return await rmpSummaryCache.getOrLoad(
+      cacheKey,
+      FOUND_CACHE_TTL_MS,
+      async () => {
         let candidates = await searchPurdueTeachersRaw(clean, 6, ratingCount);
         let picked = pickBestRmpTeacher(clean, candidates);
         if (!picked) {
@@ -373,14 +378,14 @@ export async function fetchPurdueRmpProfessor(
           }
         }
         return picked ? toTeacherSummary(picked) : null;
-      } catch {
-        return null;
-      }
-    },
-    {
-      resolveTtlMs: (summary) => (summary ? FOUND_CACHE_TTL_MS : MISSING_CACHE_TTL_MS),
-    },
-  );
+      },
+      {
+        resolveTtlMs: (summary) => (summary ? FOUND_CACHE_TTL_MS : MISSING_CACHE_TTL_MS),
+      },
+    );
+  } catch {
+    return null;
+  }
 }
 
 export function formatRmpSearchResults(

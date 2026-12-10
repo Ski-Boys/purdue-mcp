@@ -23,6 +23,14 @@ import {
   fetchBannerCourseSections,
   invalidateBannerAvailabilityCache,
 } from "../dist/sources/banner.js";
+import {
+  clearCourseInsightsCaches,
+  searchCourseInsightsByInstructor,
+} from "../dist/sources/course-insights.js";
+import {
+  clearRmpCaches,
+  fetchPurdueRmpProfessor,
+} from "../dist/sources/ratemyprofessors.js";
 
 test("TtlCache enforces bounded LRU eviction and singleflight coalescing", async () => {
   let now = 10_000;
@@ -490,5 +498,176 @@ test("Concurrent >= 12 HTTP POST requests share zero McpServer/Transport state a
     globalThis.fetch = origFetch;
     clearHttpJsonCache();
     await new Promise((resolve) => httpServer.close(resolve));
+  }
+});
+
+test("RMP never caches transient 5xx/network errors or failed BoilerClasses fallback, while caching genuine 200 empty results", async () => {
+  clearRmpCaches();
+  const origFetch = globalThis.fetch;
+
+  let rmpMode = "err500";
+  let bcMode = "err500";
+  let rmpCalls = 0;
+  let bcCalls = 0;
+
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("ratemyprofessors.com/graphql")) {
+      rmpCalls += 1;
+      if (rmpMode === "err500") return new Response("bad gateway", { status: 502 });
+      if (rmpMode === "err429") return new Response("rate limited", { status: 429 });
+      if (rmpMode === "empty") {
+        return new Response(JSON.stringify({ data: { newSearch: { teachers: { edges: [] } } } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          data: {
+            newSearch: {
+              teachers: {
+                edges: [
+                  {
+                    node: {
+                      id: "VGVhY2hlci0x",
+                      legacyId: 12345,
+                      firstName: "Paul",
+                      lastName: "Valiant",
+                      department: "Computer Science",
+                      avgRating: 4.5,
+                      avgDifficulty: 3.8,
+                      numRatings: 20,
+                      wouldTakeAgainPercent: 85,
+                      teacherRatingTags: [],
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (u.includes("boilerclasses.com/api/ratings")) {
+      bcCalls += 1;
+      if (bcMode === "err500") return new Response("upstream down", { status: 500 });
+      return new Response(
+        JSON.stringify({
+          prof: [
+            {
+              id: "bc-1",
+              legacyId: 54321,
+              firstName: "Jane",
+              lastName: "Fallback",
+              department: "Math",
+              avgRating: 4.0,
+              avgDifficulty: 3.0,
+              numRatings: 10,
+              wouldTakeAgainPercent: 80,
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    throw new Error(`Unexpected fetch in RMP test: ${u}`);
+  };
+
+  try {
+    // 1. Transient 502 must return null gracefully AND NOT cache null.
+    const first = await fetchPurdueRmpProfessor("Paul Valiant");
+    assert.equal(first, null);
+    assert.equal(rmpCalls, 1);
+
+    rmpMode = "ok";
+    const second = await fetchPurdueRmpProfessor("Paul Valiant");
+    assert.equal(second?.legacyId, 12345);
+    assert.equal(rmpCalls, 2, "must retry upstream after transient 502");
+
+    // 2. 429 + failed BoilerClasses fallback (500) must NOT cache empty result.
+    rmpMode = "err429";
+    bcMode = "err500";
+    const fbFail = await fetchPurdueRmpProfessor("Jane Fallback");
+    assert.equal(fbFail, null);
+    assert.equal(bcCalls, 1);
+
+    bcMode = "ok";
+    const fbOk = await fetchPurdueRmpProfessor("Jane Fallback");
+    assert.equal(fbOk?.legacyId, 54321);
+    assert.equal(bcCalls, 2, "must retry BoilerClasses fallback after transient 500");
+
+    // 3. Genuine 200 OK empty result IS cached.
+    rmpMode = "empty";
+    const callsBeforeEmpty = rmpCalls;
+    assert.equal(await fetchPurdueRmpProfessor("Nobody"), null);
+    assert.equal(await fetchPurdueRmpProfessor("Nobody"), null);
+    assert.equal(rmpCalls, callsBeforeEmpty + 1);
+  } finally {
+    globalThis.fetch = origFetch;
+    clearRmpCaches();
+  }
+});
+
+test("Course Insights suggestInstructor never caches transient 5xx/non-JSON errors, while caching genuine 200 empty suggestions", async () => {
+  clearCourseInsightsCaches();
+  const origFetch = globalThis.fetch;
+
+  let suggestMode = "err500";
+  let suggestCalls = 0;
+
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.endsWith("/CourseInsights/")) {
+      return new Response("<html>ok</html>", {
+        status: 200,
+        headers: {
+          "content-type": "text/html",
+          "set-cookie": "JSESSIONID=ci-test-jar; Path=/",
+        },
+      });
+    }
+    if (u.includes("/CourseInsights/courseDocument/suggestInstructor")) {
+      suggestCalls += 1;
+      if (suggestMode === "err500") return new Response("error", { status: 503 });
+      if (suggestMode === "nonjson") {
+        return new Response("<html>Maintenance</html>", {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        });
+      }
+      return new Response("[]", {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    throw new Error(`Unexpected fetch in Course Insights test: ${u}`);
+  };
+
+  try {
+    await assert.rejects(
+      () => searchCourseInsightsByInstructor("Glubokov", "PWL"),
+      /HTTP 503/,
+    );
+    assert.equal(suggestCalls, 1);
+
+    suggestMode = "nonjson";
+    await assert.rejects(
+      () => searchCourseInsightsByInstructor("Glubokov", "PWL"),
+      /non-JSON/,
+    );
+    assert.equal(suggestCalls, 2);
+
+    // Genuine 200 OK empty array IS cached.
+    suggestMode = "empty";
+    const res1 = await searchCourseInsightsByInstructor("Glubokov", "PWL");
+    const res2 = await searchCourseInsightsByInstructor("Glubokov", "PWL");
+    assert.deepEqual(res1.docs, []);
+    assert.deepEqual(res2.docs, []);
+    assert.equal(suggestCalls, 3, "only 1 upstream call for cached genuine 200 []");
+  } finally {
+    globalThis.fetch = origFetch;
+    clearCourseInsightsCaches();
   }
 });
